@@ -29,7 +29,10 @@
 	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsLocalNetworking</key>
+		<!-- Tắt ATS: PC dùng chứng chỉ tự ký, app tự kiểm bằng mã băm đã ghim (Session). Chỉ miễn mạng nội bộ thì vào qua
+		     Tailscale (100.64/10), IP công khai, tên miền bị iOS chặn với lỗi SSL -1200. Có NSAllowsLocalNetworking thì iOS
+		     bỏ qua NSAllowsArbitraryLoads, nên chỉ để một khoá này. -->
+		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
 </dict>
