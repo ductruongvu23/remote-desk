@@ -18,6 +18,7 @@ Xem và điều khiển được cả iPhone đã jailbreak có cài TrollVNC, t
 |---|---|
 | `remote_host.cpp` | App máy chủ trên PC (C++ thuần Win32). Chụp màn hình DXGI, mã hoá NVENC/QSV qua Media Foundation, WebSocket qua TLS (Schannel), ghép iPhone bằng mã QR, đăng nhập bằng tài khoản (PBKDF2 + khoá thiết bị), bitrate tự điều chỉnh, mở cổng router bằng UPnP, tên miền riêng (DDNS), chuyển file với iPhone, tự cập nhật, xem và điều khiển iPhone có TrollVNC (RFB, mã hoá Tight + JPEG). Giao diện có thanh bên như Cài đặt của Windows 11, sáng/tối theo Windows. |
 | `ios/` | App iPhone (SwiftUI, iOS 15+, kính lỏng trên iOS 26). Giải mã phần cứng, quét mã QR trên PC, tự tìm PC trong mạng, tự chọn đường LAN / Internet. Keymap có sẵn cho Minecraft, CS2, Valorant, PUBG, Genshin, Star Rail, ZZZ, Wuthering Waves, Roblox, GTA V, MOBA (cần di chuyển, liên thanh, kéo để ngắm, con quay, nút "Chuột" bấm tại chỗ). Bảng điều khiển nổi: chất lượng hình, keymap, con quay, gửi file. Điều khiển iPhone/iPad khác có TrollVNC. |
+| `android/` | App Android TV / Google TV (Kotlin, Android 8+): xem và điều khiển PC bằng chuột, bàn phím cắm vào TV (chuột bắt kiểu Moonlight, gửi chuyển động tương đối), giải mã phần cứng HEVC/H.264. |
 | `remote_desktop.html` | Bản cho Safari (WebCodecs), PC tự phục vụ ở `https://<IP PC>:8443`. |
 
 ## Dùng lần đầu
@@ -51,6 +52,18 @@ Các lần sau, mở app là thấy danh sách máy. Chấm xanh nghĩa là PC �
 - Trên PC, trang **Truy cập từ xa**: bật **Từ Internet**. Router/modem phải chuyển cổng TCP 8443 về PC (PC tự mở cổng trên router có UPnP; modem nhà mạng thường phải làm tay một lần).
 - Đặt **Tên miền riêng** (DDNS) để IP nhà đổi vẫn vào được. Tạo miễn phí ở [duckdns.org](https://www.duckdns.org), điền tên + token, PC tự cập nhật. Modem đã có DDNS thì chỉ cần điền tên.
 - Ở xa và chưa ghép bằng mã QR: trên iPhone bấm **+** > **Thêm PC bằng địa chỉ**, nhập tên miền và tài khoản của PC.
+
+## Trên TV (Android TV / Google TV)
+
+1. Chép `RemoteDesk-AndroidTV-*.apk` vào USB, cắm vào TV và cài bằng trình quản lý tệp (cho phép cài app ngoài cửa hàng).
+2. Mở Remote Desk trên TV: PC trong cùng mạng tự hiện ra. Lần đầu đăng nhập bằng tài khoản của PC, lần sau vào thẳng.
+3. Cắm chuột, bàn phím (USB hoặc Bluetooth) vào TV để điều khiển PC. Nút Quay lại của remote bấm 2 lần để thoát.
+
+## Mạng và bảo mật
+
+- Kênh điều khiển dùng TLS 1.3 (TLS 1.2 cho máy cũ), chứng chỉ PC được ghim trên iPhone và TV.
+- App iPhone nhận hình qua UDP mã hoá AES-256-GCM từng gói, kèm 20% gói dư Reed-Solomon: 4G rớt vài gói vẫn không giật. UDP bị chặn thì tự dùng TCP. Ở ngoài, modem phải chuyển cả TCP và UDP 8443.
+- Tailscale: cài Tailscale trên PC và iPhone (cùng tài khoản) là vào được từ mọi nơi mà không cần mở cổng. App thử mọi địa chỉ của PC cùng lúc và dùng đường thông đầu tiên.
 
 ## Chuyển file
 

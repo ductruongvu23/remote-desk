@@ -27,6 +27,26 @@ jobs:
           name: ios
           path: ios/build/RemoteDesk-unsigned.ipa
 
+  android:  # app Android TV / Google TV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - name: Unit test và build APK
+        run: |
+          V=${GITHUB_REF_NAME#v}
+          gradle -p android --no-daemon -PappVersion=${V%%-*} testDebugUnitTest assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
   windows:
     runs-on: windows-latest
     defaults:
@@ -54,7 +74,7 @@ jobs:
             RemoteDesk-Setup-*.exe
 
   release:
-    needs: [ios, windows]
+    needs: [ios, windows, android]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -66,6 +86,7 @@ jobs:
           mv ios/RemoteDesk-unsigned.ipa "RemoteDesk-iOS-$TAG-unsigned.ipa"
           mv windows/RemoteDesk-Windows.zip "RemoteDesk-Windows-$TAG.zip"
           mv windows/RemoteDesk-Setup-*.exe "RemoteDesk-Windows-$TAG-Setup.exe"
+          mv android/app-debug.apk "RemoteDesk-AndroidTV-$TAG.apk"
           # Nguồn AltStore/SideStore: thêm một lần thì chúng tự cập nhật app iPhone khi có Release mới
           # (link cố định .../releases/latest/download/altstore.json luôn trỏ tới bản mới nhất)
           python3 - <<PY
@@ -91,6 +112,7 @@ jobs:
           **Tải về**
           - \`RemoteDesk-Windows-$TAG-Setup.exe\`: bộ cài cho PC (khuyên dùng). Không cần quyền quản trị, có lối tắt, gỡ trong Cài đặt > Ứng dụng.
           - \`RemoteDesk-Windows-$TAG.zip\`: bản không cần cài, app máy chủ cho PC (giải nén, chạy \`remote_host.exe\`, tạo tài khoản lần đầu). Giữ \`remote_desktop.html\` cùng thư mục.
+          - \`RemoteDesk-AndroidTV-$TAG.apk\`: app cho Android TV / Google TV (Android 8+), điều khiển bằng chuột, bàn phím cắm vào TV. Chép vào USB rồi cài trên TV.
           - \`RemoteDesk-iOS-$TAG-unsigned.ipa\`: app iPhone chưa ký. Ký và cài bằng Sideloadly (Apple ID của bạn), hoặc AltStore.
 
           **Dùng lần đầu**
@@ -103,4 +125,4 @@ jobs:
           # tag có dấu "-" (v1.2.0-beta.1) là bản thử: pre-release, không thành "latest" nên app tự cập nhật bỏ qua
           PRE=$([[ "$TAG" == *-* ]] && echo --prerelease || true)
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Remote Desk $TAG" --notes-file notes.md $PRE \
-            "RemoteDesk-iOS-$TAG-unsigned.ipa" "RemoteDesk-Windows-$TAG-Setup.exe" "RemoteDesk-Windows-$TAG.zip" altstore.json
+            "RemoteDesk-iOS-$TAG-unsigned.ipa" "RemoteDesk-Windows-$TAG-Setup.exe" "RemoteDesk-Windows-$TAG.zip" "RemoteDesk-AndroidTV-$TAG.apk" altstore.json
