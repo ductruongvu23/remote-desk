@@ -74,6 +74,8 @@ PY
     xcrun simctl ui "$UDID" appearance $mode
     shot "home-$mode" -hosts "<$hosts>"
     shot "stream-$mode" --demo-stream
+    shot "rails-$mode" --demo-stream --demo-rails
+    shot "keyedit-$mode" --demo-stream --demo-edit
   done
   kill $b1 $b2 2>/dev/null || true
   exit

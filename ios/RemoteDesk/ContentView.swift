@@ -25,6 +25,7 @@ struct ContentView: View {
     @State private var scanning = false
     @State private var scanned: URL?
     @State private var newVersion: String?
+    @State private var updateNote: String?  // kết quả lần bấm "Kiểm tra cập nhật"
 
     private var pcs: [Machine<SavedHost, NWBrowser.Result>] {
         Machine.merge(store.hosts, discovery.found, name: \.name, address: \.address, foundName: Discovery.name)
@@ -71,9 +72,7 @@ struct ContentView: View {
             discovery.start()
             rfb.start()
         }
-        .task {
-            if let v = await AppUpdate.latest(), AppUpdate.newer(v, than: AppUpdate.current) { newVersion = v }
-        }
+        .task { await checkUpdate(manual: false) }
     }
 
     private var list: some View {
@@ -110,6 +109,24 @@ struct ContentView: View {
                     Text("iPhone, iPad khác đã jailbreak và bật TrollVNC, cùng mạng Wi‑Fi. Nút Home, bàn phím và nút nguồn ở nút nhỏ giữa mép trên.")
                 }
             }
+            Section {
+                LabeledRow("Phiên bản", value: AppUpdate.current)
+                if newVersion == nil {
+                    Button { Task { await checkUpdate(manual: true) } } label: {
+                        HStack {
+                            Label("Kiểm tra cập nhật", systemImage: "arrow.triangle.2.circlepath")
+                            Spacer()
+                            if let updateNote { Text(updateNote).foregroundStyle(Theme.slate) }
+                        }
+                    }
+                }
+                NavigationLink { SettingsView() } label: { Label("Cài đặt điều khiển và hiển thị", systemImage: "gearshape") }
+                Link(destination: AppUpdate.page) { Label("Trang phát hành, tải bản cho PC và TV", systemImage: "safari") }
+            } header: {
+                Text("Ứng dụng").font(.title3.weight(.semibold)).foregroundStyle(Theme.ink).textCase(nil)
+            } footer: {
+                Text("File PC gửi xuống nằm trong app Tệp > Trên iPhone > Remote Desk > Nhận từ PC. App trên PC tự cập nhật khi có bản mới.")
+            }
         }
         .listStyle(.insetGrouped)
         .sheet(item: $form, onDismiss: {
@@ -135,6 +152,15 @@ struct ContentView: View {
                 form = nil
             }
         }
+    }
+
+    private func checkUpdate(manual: Bool) async {
+        if manual { updateNote = "Đang kiểm tra…" }
+        guard let v = await AppUpdate.latest() else {
+            if manual { updateNote = "Không hỏi được GitHub" }
+            return
+        }
+        if AppUpdate.newer(v, than: AppUpdate.current) { newVersion = v } else if manual { updateNote = "Đã là bản mới nhất" }
     }
 
     /// Dòng phụ: có trong mạng thì báo vậy (kèm chấm xanh), không thì địa chỉ đã lưu (bỏ cổng).
@@ -431,5 +457,67 @@ struct UpdateRow: View {
             }
         }
         .padding(.vertical, 6)
+    }
+}
+
+/// Cài đặt dùng chung cho mọi PC (cùng khoá UserDefaults với Session, áp dụng từ lần kết nối sau);
+/// trong lúc điều khiển vẫn chỉnh được ở bảng bên trái.
+struct SettingsView: View {
+    @AppStorage("sensitivity") private var sensitivity = 2.2
+    @AppStorage("lookSens") private var lookSens = 1.5
+    @AppStorage("keysHidden") private var keysHidden = false
+    @AppStorage("keyFade") private var keyFade = 0.15
+    @AppStorage("stats") private var stats = StatsStyle.full
+    @AppStorage("barFade") private var barFade = 0.0
+    @AppStorage("sideRails") private var sideRails = true
+    @AppStorage("gyro") private var gyro = GyroMode.off
+    @AppStorage("gyroSens") private var gyroSens = 1.0
+    @AppStorage("gyroInvertY") private var gyroInvertY = false
+    @State private var confirmReset = false
+
+    var body: some View {
+        Form {
+            Section {
+                SliderRow(title: "Độ nhạy trackpad", value: String(format: "%.1f×", sensitivity), v: $sensitivity, range: 0.5...6)
+                SliderRow(title: "Độ nhạy camera (vuốt xoay)", value: String(format: "%.1f×", lookSens), v: $lookSens, range: 0.3...6)
+            } header: { Text("Chạm và chuột") }
+            Section {
+                Toggle("Hiện nút keymap", isOn: Binding(get: { !keysHidden }, set: { keysHidden = !$0 }))
+                SliderRow(title: "Độ mờ nút", value: "\(Int(keyFade * 100))%", v: $keyFade, range: 0...0.9)
+            } header: { Text("Nút keymap") } footer: {
+                Text("Hồ sơ keymap theo game và vị trí nút chỉnh trong lúc điều khiển: bảng bên trái > Sửa keymap.")
+            }
+            Section {
+                Picker("Thông số", selection: $stats) {
+                    ForEach(StatsStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                SliderRow(title: "Độ mờ nút nổi và thông số", value: "\(Int(barFade * 100))%", v: $barFade, range: 0...0.9)
+                Toggle("Đặt thông số và nút ở hai dải đen bên hình", isOn: $sideRails)
+            } header: { Text("Trên màn hình điều khiển") } footer: {
+                Text("iPhone màn dài xem hình 16:9 thì hai bên còn dải đen: thông số nằm bên trái, nút mở bảng, bàn phím, ẩn phím nằm bên phải, không che hình.")
+            }
+            Section {
+                Picker("Con quay", selection: $gyro) {
+                    ForEach(GyroMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                SliderRow(title: "Độ nhạy", value: String(format: "%.1f×", gyroSens), v: $gyroSens, range: 0.2...4)
+                Toggle("Đảo trục dọc", isOn: $gyroInvertY)
+            } header: { Text("Ngắm bằng con quay") }
+            Section {
+                Button("Khôi phục cài đặt mặc định", role: .destructive) { confirmReset = true }
+            } footer: {
+                Text("Chất lượng hình (độ phân giải, khung/s, bitrate) lưu trên PC, chỉnh trong lúc điều khiển: bảng bên trái > Chất lượng hình.")
+            }
+        }
+        .navigationTitle("Cài đặt")
+        .confirmationDialog("Khôi phục cài đặt mặc định?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Khôi phục", role: .destructive) {
+                for k in ["sensitivity", "lookSens", "keysHidden", "keyFade", "stats", "barFade", "sideRails", "gyro", "gyroSens", "gyroInvertY"] {
+                    UserDefaults.standard.removeObject(forKey: k)
+                }
+            }
+        }
     }
 }

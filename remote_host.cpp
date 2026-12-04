@@ -65,6 +65,10 @@ using Clock = std::chrono::steady_clock;
 
 static std::atomic<int> g_fps{60}, g_mbps{20}, g_width{1920};
 static const int RES_W[] = {1280, 1920, 2560, 0}, FPS_V[] = {30, 60, 90, 120}, RATE_V[] = {5, 10, 20, 30, 50};  // 0 = độ phân giải gốc
+// Giá trị bất kỳ trong khoảng này (iPhone chỉnh bằng thanh trượt); các mức trên chỉ là nút chọn nhanh trên cửa sổ PC
+static bool quality_ok(int grp, int v) {
+    return grp == 0 ? v == 0 || (v >= 640 && v <= 3840) : grp == 1 ? v >= 10 && v <= 144 : grp == 2 ? v >= 1 && v <= 150 : true;
+}
 static int g_port = 8443;
 static std::atomic<bool> g_hevc{true}, g_remote{false};  // mã hoá HEVC; cho vào từ Internet (mở cổng router)
 static std::wstring g_dir;  // thư mục chứa exe
@@ -74,7 +78,7 @@ static HWND g_hwnd;  // cửa sổ chính (null khi self-test)
 static std::mutex g_logmu;
 static std::vector<string> g_logq;
 #define WM_APP_LOG (WM_APP + 1)
-#define WM_APP_SET (WM_APP + 2)  // iPhone đổi chất lượng: wParam nhóm (0 độ phân giải, 1 fps, 2 bitrate, 3 mã hoá), lParam vị trí
+#define WM_APP_SET (WM_APP + 2)  // iPhone đổi chất lượng: wParam nhóm (0 độ phân giải, 1 fps, 2 bitrate, 3 mã hoá), lParam giá trị
 
 static void logf(const char* fmt, ...) {
     char b[512];
@@ -2250,16 +2254,13 @@ struct Session {
                                   jesc(enc_name) + R"(","size":[)" + std::to_string(vw) + "," + std::to_string(vh) + R"(],"q":[)" +
                                   std::to_string(g_width) + "," + std::to_string(g_fps) + "," + std::to_string(g_mbps) + "," +
                                   (g_hevc ? "1" : "0") + "]}");
-            } else if (ty == "quality") {  // iPhone đổi chất lượng: chỉ nhận đúng các mức có trên cửa sổ PC
-                const int* tab[] = {RES_W, FPS_V, RATE_V};
-                const int cnt[] = {4, 4, 5};
+            } else if (ty == "quality") {  // iPhone đổi chất lượng: giá trị bất kỳ trong khoảng cho phép
                 const char* key[] = {"w", "fps", "mbps", "hevc"};
                 for (int grp = 0; grp < 4; grp++) {
                     double v;
                     if (!jnum(m, key[grp], v)) continue;
-                    int idx = grp == 3 ? (v != 0) : -1;
-                    for (int i = 0; grp < 3 && i < cnt[grp]; i++) if (tab[grp][i] == (int)v) idx = i;
-                    if (idx >= 0 && g_hwnd) PostMessageW(g_hwnd, WM_APP_SET, grp, idx);  // áp dụng, lưu, phát lại ở luồng giao diện
+                    int iv = grp == 3 ? (v != 0) : (int)v;
+                    if (quality_ok(grp, iv) && g_hwnd) PostMessageW(g_hwnd, WM_APP_SET, grp, iv);  // áp dụng, lưu, phát lại ở luồng giao diện
                 }
             } else if (ty == "keymap") {
                 size_t p = jfind(m, "data");
@@ -2394,22 +2395,30 @@ static void update_now(Release r) {
     }
     g_updating = false;
 }
+static std::atomic<bool> g_checking{false};
+static bool check_update() {  // false: không hỏi được GitHub
+    Release r;
+    bool got = parse_release(https_get(L"api.github.com", L"/repos/ductruongvu23/remote-desk/releases/latest"), r);
+    if (got && newer(r.tag, RD_VERSION) && latest_update().tag != r.tag) {
+        {
+            std::lock_guard g(g_updmu);
+            g_rel = r;
+        }
+        logf("Có bản mới Remote Desk %s (đang dùng %s)", r.tag.c_str(), RD_VERSION);
+    }
+    return got;
+}
+static void check_now() {  // nút "Kiểm tra cập nhật"
+    if (g_checking.exchange(true)) return;
+    if (!check_update()) logf("Không hỏi được GitHub để kiểm tra cập nhật (mạng?)");
+    else if (latest_update().tag.empty()) logf("Đang dùng bản mới nhất (%s)", RD_VERSION);
+    g_checking = false;
+}
 static void update_loop() {
     if (!newer(RD_VERSION, "0")) return;  // bản tự build: không có số phiên bản để so
     auto next = Clock::now() + std::chrono::minutes(1);
     for (;; Sleep(60000)) {
-        if (Clock::now() >= next) {
-            Release r;
-            bool got = parse_release(https_get(L"api.github.com", L"/repos/ductruongvu23/remote-desk/releases/latest"), r);
-            next = Clock::now() + (got ? std::chrono::hours(6) : std::chrono::minutes(30));
-            if (got && newer(r.tag, RD_VERSION) && latest_update().tag != r.tag) {
-                {
-                    std::lock_guard g(g_updmu);
-                    g_rel = r;
-                }
-                logf("Có bản mới Remote Desk %s (đang dùng %s)", r.tag.c_str(), RD_VERSION);
-            }
-        }
+        if (Clock::now() >= next) next = Clock::now() + (check_update() ? std::chrono::hours(6) : std::chrono::minutes(30));
         Release r = latest_update();
         bool idle;
         {
@@ -2741,9 +2750,11 @@ static int pick(const int* v, int n, int x, int def) {
 }
 static void load_settings() {
     auto ini = ini_path();
-    g_width = RES_W[pick(RES_W, 4, GetPrivateProfileIntW(L"stream", L"width", 1920, ini.c_str()), 1)];
-    g_fps = FPS_V[pick(FPS_V, 4, GetPrivateProfileIntW(L"stream", L"fps", 60, ini.c_str()), 1)];
-    g_mbps = RATE_V[pick(RATE_V, 5, GetPrivateProfileIntW(L"stream", L"mbps", 20, ini.c_str()), 2)];
+    auto rd = [&](const wchar_t* k, int grp, int def) {
+        int v = GetPrivateProfileIntW(L"stream", k, def, ini.c_str());
+        return quality_ok(grp, v) ? v : def;
+    };
+    g_width = rd(L"width", 0, 1920), g_fps = rd(L"fps", 1, 60), g_mbps = rd(L"mbps", 2, 20);
     g_hevc = GetPrivateProfileIntW(L"stream", L"hevc", 1, ini.c_str()) != 0;
     g_autoupdate = GetPrivateProfileIntW(L"app", L"autoupdate", 1, ini.c_str()) != 0;  // 0: chỉ báo, không tự cài
     g_remote = GetPrivateProfileIntW(L"net", L"remote", 0, ini.c_str()) != 0;
@@ -3186,8 +3197,9 @@ static void refresh_status() {
     }
     set_text(h_net, wide(net));
     Release up = latest_update();
-    set_off(h_upd, up.tag.empty() && !g_updating);
-    set_text(h_upd, g_updating ? L"Đang cập nhật…" : L"Cập nhật lên " + wide(up.tag));
+    set_off(h_upd, !newer(RD_VERSION, "0"));  // bản tự build: không có gì để so
+    set_text(h_upd, g_updating ? L"Đang cập nhật…" : g_checking ? L"Đang kiểm tra…"
+                    : up.tag.empty() ? L"Kiểm tra cập nhật" : L"Cập nhật lên " + wide(up.tag));
     string dn = ddns_name();
     set_text(h_ddns, dn.empty() ? L"Chưa đặt. Cần khi IP nhà hay đổi" : wide(dn));
     string rfb, rname;
@@ -3216,13 +3228,17 @@ static void append_logs() {
         SendMessageW(h_log, EM_REPLACESEL, FALSE, (LPARAM)((n ? L"\r\n" : L"") + (ts + wide(s))).c_str());
     }
 }
-static void apply_setting(int grp, int idx) {
-    g_sel[grp] = idx;
-    if (grp == 0) g_width = RES_W[idx];
-    if (grp == 1) g_fps = FPS_V[idx];
-    if (grp == 2) g_mbps = RATE_V[idx];
-    if (grp == 3) g_hevc = idx == 1;
-    if (grp == 4) g_remote = idx == 1;  // luồng nền tự mở/đóng cổng router
+static void sync_sel() {  // mức chọn nhanh đang sáng; giá trị lẻ (chỉnh từ iPhone) thì không sáng nút nào
+    g_sel[0] = pick(RES_W, 4, g_width, -1), g_sel[1] = pick(FPS_V, 4, g_fps, -1), g_sel[2] = pick(RATE_V, 5, g_mbps, -1);
+    g_sel[3] = g_hevc, g_sel[4] = g_remote;
+}
+static void apply_setting(int grp, int v) {  // v: giá trị (độ phân giải, fps, Mbps) hoặc 0/1
+    if (grp == 0) g_width = v;
+    if (grp == 1) g_fps = v;
+    if (grp == 2) g_mbps = v;
+    if (grp == 3) g_hevc = v == 1;
+    if (grp == 4) g_remote = v == 1;  // luồng nền tự mở/đóng cổng router
+    sync_sel();
     save_settings();
     for (auto& s : g_segs) if (s.grp == grp) InvalidateRect(s.h, nullptr, FALSE);
     if (grp == 4) return;
@@ -3886,7 +3902,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (LOWORD(wp) == ID_VNC) {
             vnc_dialog();
         } else if (LOWORD(wp) == ID_UPDATE) {  // bản zip/tự build: mở trang tải; bản đã cài: cập nhật ngay
-            if (installed_copy()) std::thread(update_now, latest_update()).detach();
+            if (latest_update().tag.empty()) std::thread(check_now).detach();
+            else if (installed_copy()) std::thread(update_now, latest_update()).detach();
             else ShellExecuteW(h, L"open", RELEASES, nullptr, nullptr, SW_SHOWNORMAL);
         } else if (LOWORD(wp) == ID_FORGET) {
             forget_devices();
@@ -3897,7 +3914,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (LOWORD(wp) >= ID_NAV && LOWORD(wp) < ID_NAV + PG_COUNT) {
             show_page(LOWORD(wp) - ID_NAV);
         } else if (LOWORD(wp) >= ID_SEG && LOWORD(wp) < ID_NAV && HIWORD(wp) == BN_CLICKED) {
-            apply_setting((LOWORD(wp) - ID_SEG) / 10, (LOWORD(wp) - ID_SEG) % 10);
+            int grp = (LOWORD(wp) - ID_SEG) / 10, idx = (LOWORD(wp) - ID_SEG) % 10;
+            apply_setting(grp, grp == 0 ? RES_W[idx] : grp == 1 ? FPS_V[idx] : grp == 2 ? RATE_V[idx] : idx);
         }
         return 0;
     case WM_DROPFILES: {  // kéo file vào cửa sổ: gửi tới iPhone
@@ -3953,8 +3971,7 @@ static void run_ui() {
     RECT rc{0, 0, S(WIN_W), S(WIN_H)};
     AdjustWindowRectExForDpi(&rc, style, FALSE, 0, GetDpiForWindow(g_hwnd));
     SetWindowPos(g_hwnd, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
-    g_sel[0] = pick(RES_W, 4, g_width, 1), g_sel[1] = pick(FPS_V, 4, g_fps, 1), g_sel[2] = pick(RATE_V, 5, g_mbps, 2);
-    g_sel[3] = g_hevc, g_sel[4] = g_remote;
+    sync_sel();
 
     // Thanh bên: tên app, các trang, nút cập nhật khi có bản mới, trạng thái ở chân
     std::wstring ver = newer(RD_VERSION, "0") ? L"Phiên bản " + wide(RD_VERSION) : L"Bản tự build";
@@ -4390,6 +4407,9 @@ static int self_test() {
     CHECK(c2 && !created);
     delete_cert(c2, L"RemoteDesk Selftest");
     CertFreeCertificateContext(c);
+    CHECK(quality_ok(0, 0) && quality_ok(0, 1600) && !quality_ok(0, 100) && !quality_ok(0, 5000));  // chất lượng chỉnh từ iPhone
+    CHECK(quality_ok(1, 75) && !quality_ok(1, 0) && !quality_ok(1, 500) && quality_ok(2, 35) && !quality_ok(2, 0) && !quality_ok(2, 1000));
+    CHECK(pick(RATE_V, 5, 35, -1) == -1 && pick(RATE_V, 5, 20, -1) == 2);
     printf("self-test OK\n");
     return 0;
 }

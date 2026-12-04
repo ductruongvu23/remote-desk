@@ -73,7 +73,12 @@ final class StreamUIView: UIView, UIKeyInput {
         setGyro(gyro)
     }
 
-    private func home(_ i: Int) -> CGPoint { CGPoint(x: CGFloat(keys[i].x) * bounds.width, y: CGFloat(keys[i].y) * bounds.height) }
+    /// Dải đen hai bên đang chứa thông số và nút (SideRails): keymap trải trong phần hình ở giữa để không đè lên chúng.
+    var inset: CGFloat = 0 {
+        didSet { if inset != oldValue && stickOrigin.isEmpty { for i in caps.indices { caps[i].center = home(i) } } }
+    }
+    private var keyWidth: CGFloat { max(1, bounds.width - 2 * inset) }
+    private func home(_ i: Int) -> CGPoint { CGPoint(x: inset + CGFloat(keys[i].x) * keyWidth, y: CGFloat(keys[i].y) * bounds.height) }
 
     /// Nút thường xét trước (kể cả nằm trong vùng cần), rồi tới vùng cần. Cần nổi nhận ngón trong bán kính gấp 2,2 lần đế.
     private func control(at p: CGPoint) -> Int? {
@@ -152,7 +157,7 @@ final class StreamUIView: UIView, UIKeyInput {
                     let s = dragStart[t] ?? p
                     if hypot(p.x - s.x, p.y - s.y) > 8 { dragMoved.insert(t) }
                     guard dragMoved.contains(t) else { continue }
-                    keys[i].x = Double(min(max((p.x / bounds.width * 100).rounded() / 100, 0), 1))  // bám lưới 1% cho dễ thẳng hàng
+                    keys[i].x = Double(min(max(((p.x - inset) / keyWidth * 100).rounded() / 100, 0), 1))  // bám lưới 1% cho dễ thẳng hàng
                     keys[i].y = Double(min(max((p.y / bounds.height * 100).rounded() / 100, 0), 1))
                     caps[i].center = home(i)
                 } else if keys[i].isStick {
@@ -452,6 +457,7 @@ final class KeyCap: UIView {
 
 struct StreamCanvas: UIViewRepresentable {
     @ObservedObject var session: Session
+    var inset: CGFloat = 0
 
     func makeUIView(context: Context) -> StreamUIView {
         let v = StreamUIView(session: session)
@@ -462,10 +468,9 @@ struct StreamCanvas: UIViewRepresentable {
     func updateUIView(_ v: StreamUIView, context: Context) {
         v.apply(keymap: session.keymap, editing: session.editing, hidden: session.keysHidden, fade: session.keyFade,
                 gyro: session.gyro)
+        v.inset = inset
     }
 }
-
-struct EditTarget: Identifiable { let id: Int }
 
 struct StreamView: View {
     @ObservedObject var session: Session
@@ -476,6 +481,15 @@ struct StreamView: View {
     @State private var panel = false
     @State private var pickPhotos = false
     @State private var pickFiles = false
+    @State private var screen = CGSize.zero  // cả màn hình (gồm vùng tai thỏ)
+
+    /// Hình 16:9 trên iPhone màn dài chừa hai dải đen hai bên. Đủ rộng thì thông số và nút nằm trong đó, không đè lên hình.
+    private var bar: CGFloat {
+        let p = session.link.size.split(separator: "×").compactMap { Double($0) }
+        let aspect = p.count == 2 && p[1] > 0 ? p[0] / p[1] : 16.0 / 9
+        let w = (screen.width - screen.height * aspect) / 2
+        return session.sideRails && w >= 70 ? w : 0
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -488,16 +502,19 @@ struct StreamView: View {
                         pass = ""
                     } cancel: { close() }
                 }
-            StreamCanvas(session: session).ignoresSafeArea()
+            StreamCanvas(session: session, inset: bar).ignoresSafeArea()
                 .sheet(isPresented: $pickPhotos) { PhotoPicker { session.send(files: $0) }.ignoresSafeArea() }
             // Giữa mép trên để trống (các mẫu keymap chừa chỗ): một nút nhỏ mở bảng, hoặc thanh sửa keymap
+            if bar > 0 && !session.editing && !panel {
+                SideRails(session: session, width: bar, panel: { show(true) }, keyboard: { session.view?.toggleKeyboard() })
+            }
             VStack(spacing: 8) {
-                if session.editing { editBar } else if !panel { handle }  // bảng đang mở: nút mở bảng không ló ra cạnh bảng
+                if session.editing { editBar } else if !panel && bar == 0 { handle }  // bảng đang mở: nút mở bảng không ló ra cạnh bảng
                 if let tr = session.transfer {
                     TransferBadge(transfer: tr) { session.transfer = nil }
                 }
                 Spacer()
-                if session.stats != .off && session.state == .streaming && !panel {  // thông số đã có ở đầu bảng
+                if session.stats != .off && session.state == .streaming && !panel && bar == 0 {  // thông số đã có ở đầu bảng
                     HStack {
                         LinkBadge(link: session.link, compact: session.stats == .compact)
                         Spacer()
@@ -522,16 +539,23 @@ struct StreamView: View {
                 .ignoresSafeArea(edges: .vertical)
                 .transition(.move(edge: .leading))
             }
+            if let i = session.editIndex, session.keymap.indices.contains(i) {
+                // Sửa nút trong tấm nổi phía bên kia nút đang sửa: vẫn thấy keymap, không che cả màn hình
+                SidePanel(trailing: session.keymap[i].x < 0.5) {
+                    KeyEditor(session: session, index: i) { session.editIndex = nil }.id(i)
+                }
+                .transition(.opacity)
+            }
             statusCard.frame(maxHeight: .infinity)
         }
+        .background(GeometryReader { g in
+            Color.clear.onAppear { screen = g.size }.onChange(of: g.size) { screen = $0 }
+        }.ignoresSafeArea())
         .fileImporter(isPresented: $pickFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { r in
             if case .success(let urls) = r { session.send(files: urls.compactMap { try? Files.stage($0) }) }
         }
         .statusBarHidden()
         .gameScreen()
-        .sheet(item: Binding(get: { session.editIndex.map(EditTarget.init) }, set: { session.editIndex = $0?.id })) { t in
-            KeyEditor(session: session, index: t.id)
-        }
         .alert("Chứng chỉ của PC đã đổi", isPresented: .constant(session.state == .certChanged)) {
             Button("Tin chứng chỉ mới") { session.trustNewCert() }
             Button("Đóng", role: .cancel, action: close)
@@ -544,7 +568,12 @@ struct StreamView: View {
             if demo {
                 session.state = .streaming
                 session.link = LinkStats(fps: 60, ping: 12, mbps: 18.4, size: "1920×1080", enc: "NVIDIA HEVC", network: "Wi‑Fi")
-                panel = true
+                let a = CommandLine.arguments  // --demo-rails: dải đen hai bên; --demo-edit: đang sửa một nút
+                panel = !a.contains("--demo-rails") && !a.contains("--demo-edit")
+                if a.contains("--demo-edit") && !session.keymap.isEmpty {
+                    session.editing = true
+                    session.editIndex = 0
+                }
             } else {
                 session.connect()
             }
@@ -681,8 +710,6 @@ struct ControlPanel: View {
     var edit: () -> Void
     @State private var confirmDelete = false
 
-    private static let resolutions = [(1280, "720p"), (1920, "1080p"), (2560, "1440p"), (0, "Gốc")]
-    private static let rates = [30, 60, 90, 120], bitrates = [5, 10, 20, 30, 50]
 
     var body: some View {
         GeometryReader { g in
@@ -755,17 +782,20 @@ struct ControlPanel: View {
 
     private var quality: some View {
         PanelSection("Chất lượng hình") {
-            segment("Độ phân giải", Self.resolutions.map(\.1), Self.resolutions.firstIndex { $0.0 == session.quality.width }) {
-                session.setQuality(width: Self.resolutions[$0].0)
+            Toggle("Độ phân giải gốc của PC", isOn: Binding(get: { session.quality.width == 0 },
+                                                            set: { session.setQuality(width: $0 ? 0 : 1920) })).font(.text(13))
+            if session.quality.width != 0 {
+                QualitySlider(title: "Độ phân giải", value: session.quality.width, range: 640...3840, step: 32,
+                              format: { "\($0) px ngang (≈\($0 * 9 / 16)p)" }) { session.setQuality(width: $0) }
             }
-            segment("Khung hình", Self.rates.map(String.init), Self.rates.firstIndex(of: session.quality.fps)) {
-                session.setQuality(fps: Self.rates[$0])
+            QualitySlider(title: "Khung hình", value: session.quality.fps, range: 10...144, format: { "\($0) khung/s" }) {
+                session.setQuality(fps: $0)
             }
-            segment("Bitrate (Mbps)", Self.bitrates.map(String.init), Self.bitrates.firstIndex(of: session.quality.mbps)) {
-                session.setQuality(mbps: Self.bitrates[$0])
+            QualitySlider(title: "Bitrate", value: session.quality.mbps, range: 1...150, format: { "\($0) Mbps" }) {
+                session.setQuality(mbps: $0)
             }
             segment("Mã hoá", ["H.264", "HEVC"], session.quality.hevc ? 1 : 0) { session.setQuality(hevc: $0 == 1) }
-            Note("Đổi là PC phát lại ngay. Hình giật, trễ thì hạ bitrate hoặc độ phân giải.")
+            Note("Kéo hoặc bấm − + để chỉnh từng nấc; thả tay là PC phát lại với mức mới. Hình giật, trễ thì hạ bitrate hoặc độ phân giải. Quá 60 khung/s cần PC đủ mạnh.")
         }
     }
 
@@ -823,6 +853,7 @@ struct ControlPanel: View {
                 session.stats = StatsStyle.allCases[$0]
             }
             SliderRow(title: "Độ mờ nút nổi và thông số", value: "\(Int(session.barFade * 100))%", v: $session.barFade, range: 0...0.9)
+            Toggle("Đặt thông số và nút ở hai dải đen bên hình", isOn: $session.sideRails).font(.text(13))
         }
     }
 
@@ -913,7 +944,7 @@ struct Note: View {
 struct KeyEditor: View {
     @ObservedObject var session: Session
     let index: Int
-    @Environment(\.dismiss) private var dismiss
+    var dismiss: () -> Void
     @State private var kind = KeyButton.Kind.key
     @State private var label = ""
     @State private var keys = ""
@@ -1009,7 +1040,6 @@ struct KeyEditor: View {
             .onAppear(perform: load)
         }
         .navigationViewStyle(.stack)
-        .sheetStyle()
     }
 
     private func load() {
@@ -1028,5 +1058,145 @@ struct KeyEditor: View {
 
     private func save() {
         if let k = draft { session.keymap[index] = k }
+    }
+}
+
+/// Chỉnh một số nguyên bằng thanh trượt và nút − +. Chỉ gửi khi thả tay (hoặc ngừng bấm − + một lúc) để PC không phát lại liên tục.
+struct QualitySlider: View {
+    let title: String
+    let value: Int
+    let range: ClosedRange<Int>
+    var step = 1
+    let format: (Int) -> String
+    let set: (Int) -> Void
+    @State private var draft: Int?
+    @State private var token = 0
+
+    var body: some View {
+        VStack(spacing: 2) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(format(draft ?? value)).monospacedDigit().foregroundStyle(Theme.slate)
+            }
+            .font(.text(12))
+            HStack(spacing: 10) {
+                Button { nudge(-step) } label: { Image(systemName: "minus") }.accessibilityLabel("Giảm \(title)")
+                Slider(value: Binding(get: { Double(draft ?? value) }, set: { draft = Self.snap(Int($0.rounded()), range, step) }),
+                       in: Double(range.lowerBound)...Double(range.upperBound)) { editing in
+                    if !editing { commit() }
+                }
+                Button { nudge(step) } label: { Image(systemName: "plus") }.accessibilityLabel("Tăng \(title)")
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .buttonStyle(.borderless)
+        }
+    }
+
+    /// Kẹp trong khoảng và làm tròn theo nấc tính từ đầu khoảng.
+    static func snap(_ v: Int, _ r: ClosedRange<Int>, _ step: Int) -> Int {
+        let c = min(max(v, r.lowerBound), r.upperBound)
+        return min(r.lowerBound + (c - r.lowerBound + step / 2) / step * step, r.upperBound)
+    }
+
+    private func nudge(_ d: Int) {
+        draft = Self.snap((draft ?? value) + d, range, step)
+        token += 1
+        let t = token
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { if t == token { commit() } }
+    }
+
+    private func commit() {
+        if let d = draft, d != value { set(d) }
+        draft = nil
+    }
+}
+
+/// Tấm nổi chiếm gần nửa màn ngang ở một bên (sửa nút keymap), phần còn lại vẫn thấy hình và các nút.
+struct SidePanel<Content: View>: View {
+    let trailing: Bool
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        GeometryReader { g in
+            HStack(spacing: 0) {
+                if trailing { Spacer(minLength: 0) }
+                content
+                    .frame(width: min(400, max(320, g.size.width * 0.46)))
+                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .padding(.vertical, 8)
+                if !trailing { Spacer(minLength: 0) }
+            }
+        }
+    }
+}
+
+/// Hai dải đen hai bên hình: bên trái thông số xếp dọc, bên phải các nút. Nội dung sát mép hình (xa mép máy và tai thỏ).
+struct SideRails: View {
+    @ObservedObject var session: Session
+    let width: CGFloat
+    var panel: () -> Void
+    var keyboard: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            stats.frame(width: width - 36).padding(.leading, 30).padding(.trailing, 6)
+            Spacer(minLength: 0)
+            buttons.frame(width: width - 36).padding(.leading, 6).padding(.trailing, 30)
+        }
+        .padding(.vertical, 22)
+        .ignoresSafeArea()
+    }
+
+    private var stats: some View {
+        VStack(spacing: 14) {
+            if session.stats != .off && session.state == .streaming {
+                let l = session.link
+                Circle().fill([Color.green, .yellow, .red][l.quality]).frame(width: 9, height: 9)
+                stat("\(l.fps)", "khung/s")
+                stat("\(l.ping)", "ms")
+                if session.stats == .full {
+                    stat(String(format: "%.1f", l.mbps), "Mbps")
+                    Image(systemName: Self.icon(l.network)).font(.system(size: 15)).foregroundStyle(.white.opacity(0.8))
+                    if l.network.hasSuffix("UDP") { Text("UDP").font(.text(9, .semibold)).foregroundStyle(.white.opacity(0.6)) }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .opacity(1 - session.barFade)
+        .allowsHitTesting(false)
+    }
+
+    private func stat(_ v: String, _ unit: String) -> some View {
+        VStack(spacing: 0) {
+            Text(v).font(.text(15, .semibold).monospacedDigit()).foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.5)
+            Text(unit).font(.text(9)).foregroundStyle(.white.opacity(0.6)).lineLimit(1).minimumScaleFactor(0.5)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    static func icon(_ network: String) -> String {
+        network.hasPrefix("Wi") ? "wifi" : network.hasPrefix("Hotspot") ? "cable.connector" : network.hasPrefix("Tailscale") ? "lock.shield" : "globe"
+    }
+
+    private var buttons: some View {
+        VStack(spacing: 12) {
+            button("slider.horizontal.3", "Mở bảng điều khiển", action: panel)
+            button("keyboard", "Bàn phím", action: keyboard)
+            button(session.keysHidden ? "eye" : "eye.slash", session.keysHidden ? "Hiện nút keymap" : "Ẩn nút keymap") {
+                session.keysHidden.toggle()
+            }
+            Spacer(minLength: 0)
+        }
+        .opacity(1 - session.barFade * 0.7)  // vẫn thấy để bấm
+    }
+
+    private func button(_ icon: String, _ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: 15, weight: .semibold)).frame(width: 40, height: 40)
+        }
+        .foregroundStyle(.white)
+        .overlayTrack(20)
+        .accessibilityLabel(label)
     }
 }

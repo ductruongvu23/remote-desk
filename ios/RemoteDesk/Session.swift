@@ -221,6 +221,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
     @Published var sensitivity = Session.pref("sensitivity", 2.2) { didSet { UserDefaults.standard.set(sensitivity, forKey: "sensitivity") } }
     @Published var stats = StatsStyle(rawValue: Session.pref("stats", "full")) ?? .full { didSet { UserDefaults.standard.set(stats.rawValue, forKey: "stats") } }
     @Published var barFade = Session.pref("barFade", 0.0) { didSet { UserDefaults.standard.set(barFade, forKey: "barFade") } }  // độ mờ thanh công cụ + thông số
+    @Published var sideRails = Session.pref("sideRails", true) { didSet { UserDefaults.standard.set(sideRails, forKey: "sideRails") } }  // thông số, nút ở dải đen hai bên hình
     @Published var quality = StreamQuality()  // PC báo lại mỗi giây trong pong
     private var qualityHold = 0.0
     @Published var lookSens = Session.pref("lookSens", 1.5) { didSet { UserDefaults.standard.set(lookSens, forKey: "lookSens") } }

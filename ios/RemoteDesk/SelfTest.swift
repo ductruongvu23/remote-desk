@@ -314,6 +314,10 @@ enum SelfTest {
         check(got == [key1, p1, key6] && asked == 1 && fa.lost == 1 && fa.fixed == 2, "UDP: dựng khung, mất khung thì chờ khung khoá")
         print("self-test: xong đường hình UDP")
 
+        // Thanh trượt chất lượng hình: kẹp trong khoảng, làm tròn theo nấc
+        check(QualitySlider.snap(1601, 640...3840, 32) == 1600 && QualitySlider.snap(10, 640...3840, 32) == 640, "nấc độ phân giải")
+        check(QualitySlider.snap(9999, 640...3840, 32) == 3840 && QualitySlider.snap(75, 10...144, 1) == 75, "kẹp khung/s")
+
         print(failed == 0 ? "self-test OK" : "self-test LỖI: \(failed)")
         usleep(300_000)  // cho simctl --console kịp đọc dòng cuối trước khi app thoát
         exit(failed == 0 ? 0 : 1)
