@@ -18,7 +18,7 @@ jobs:
         with:
           gradle-version: 8.10.2
       - name: Self-test (unit test) và build APK
-        run: gradle -p android --no-daemon testDebugUnitTest assembleDebug
+        run: gradle -p android --no-daemon testDebugUnitTest assembleDebug assembleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: RemoteDesk-AndroidTV

@@ -161,6 +161,7 @@ struct Capture {
     int px0 = 0, py0 = 0, px1 = 0, py1 = 0;  // vùng đã vẽ con trỏ
 
     RECT desk{};  // vị trí màn hình đang chụp trên desktop ảo (màn hình phụ có toạ độ khác 0)
+    wchar_t name[32]{};  // \\.\DISPLAYn, để đổi chế độ màn hình
 
     // disp: 0 = màn hình chính, 1, 2... = các màn hình khác xếp từ trái sang phải (màn hình ảo cho TV cũng tính).
     // Không có màn hình đó thì chụp màn hình chính. shortcut: không xoay theo màn hình dọc.
@@ -187,7 +188,10 @@ struct Capture {
             FAILED(D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) ||
             FAILED(o1->DuplicateOutput(dev.Get(), &dup)))
             return false;
-        desk = rect(outs[disp >= 0 && disp < (int)outs.size() ? disp : 0]);
+        DXGI_OUTPUT_DESC od;
+        out->GetDesc(&od);
+        desk = od.DesktopCoordinates;
+        wcscpy_s(name, od.DeviceName);
         w = desk.right - desk.left, h = desk.bottom - desk.top;
         return true;
     }
@@ -273,26 +277,50 @@ struct Capture {
     }
 };
 
-// BGRA (sw×sh) -> NV12 (dw×dh), co giãn lấy mẫu gần nhất, hệ số BT.709 giới hạn (trình duyệt mặc định 709 cho HD).
+// BGRA (sw×sh) -> NV12 (dw×dh), hệ số BT.709 giới hạn (trình duyệt mặc định 709 cho HD). Thu nhỏ thì nội suy song tuyến:
+// lấy mẫu gần nhất làm chữ răng cưa, nhoè khi PC nét hơn TV.
 // shortcut: đổi màu trên CPU (~3 ms ở 1080p); muốn 4K/120 thì chuyển sang Video Processor trên GPU.
 // Chia hàng cho các nhân CPU (1080p một nhân mất ~9 ms, là một nửa thời gian của cả khung). Mỗi phần bắt đầu ở hàng
 // chẵn vì hàng UV đi theo hàng chẵn, nên các phần không ghi đè nhau.
 static void bgra_to_nv12(const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh) {
-    std::vector<int> sxs(dw);
-    for (int x = 0; x < dw; x++) sxs[x] = (int)((int64_t)x * sw / dw) * 4;
+    bool same = sw == dw && sh == dh;
+    // vị trí nguồn của tâm điểm đích, 8 bit phần lẻ; điểm trái/trên kẹp để còn điểm bên phải/dưới
+    auto map = [](int i, int s, int d, int& at, int& f) {
+        int64_t p = std::max<int64_t>(0, (int64_t)(2 * i + 1) * s * 128 / d - 128);
+        at = std::min((int)(p >> 8), std::max(0, s - 2)), f = at == (int)(p >> 8) ? (int)(p & 255) : 255;
+        if (s < 2) at = 0, f = 0;
+    };
+    std::vector<int> sxs(dw), fxs(dw);
+    for (int x = 0; x < dw; x++) {
+        if (same) sxs[x] = x * 4, fxs[x] = 0;
+        else map(x, sw, dw, sxs[x], fxs[x]), sxs[x] *= 4;
+    }
     uint8_t* uv = dst + (size_t)dw * dh;
     auto rows = [&](int y0, int y1) {
     for (int y = y0; y < y1; y++) {
-        const uint8_t* row = src + (size_t)((int64_t)y * sh / dh) * sw * 4;
+        int sy = y, fy = 0;
+        if (!same) map(y, sh, dh, sy, fy);
+        const uint8_t* r0 = src + (size_t)sy * sw * 4;
+        const uint8_t* r1 = fy ? r0 + (size_t)sw * 4 : r0;
+        auto rgb = [&](int x, int c[3]) {
+            const uint8_t *a = r0 + sxs[x], *b = r1 + sxs[x];
+            int fx = fxs[x];
+            if (!fx && !fy) { c[0] = a[0], c[1] = a[1], c[2] = a[2]; return; }
+            for (int k = 0; k < 3; k++) {
+                int t = a[k] * (256 - fx) + a[k + 4] * fx, u = b[k] * (256 - fx) + b[k + 4] * fx;
+                c[k] = (t * (256 - fy) + u * fy + 32768) >> 16;
+            }
+        };
         uint8_t* yd = dst + (size_t)y * dw;
+        int p[3];
         for (int x = 0; x < dw; x++) {
-            const uint8_t* p = row + sxs[x];
+            rgb(x, p);
             yd[x] = (uint8_t)(((47 * p[2] + 157 * p[1] + 16 * p[0] + 128) >> 8) + 16);
         }
         if (y & 1) continue;
         uint8_t* ud = uv + (size_t)(y / 2) * dw;
         for (int x = 0; x < dw; x += 2) {
-            const uint8_t* p = row + sxs[x];
+            rgb(x, p);
             ud[x] = (uint8_t)(((-26 * p[2] - 86 * p[1] + 112 * p[0] + 128) >> 8) + 128);
             ud[x + 1] = (uint8_t)(((112 * p[2] - 102 * p[1] - 10 * p[0] + 128) >> 8) + 128);
         }
@@ -304,6 +332,50 @@ static void bgra_to_nv12(const uint8_t* src, int sw, int sh, uint8_t* dst, int d
     for (int y0 = step; y0 < dh; y0 += step) th.emplace_back(rows, y0, std::min(dh, y0 + step));
     rows(0, std::min(dh, step));
     for (auto& t : th) t.join();
+}
+
+// Khung phát vừa màn hình client (fw×fh, 0 = không biết): giữ tỉ lệ, không phóng to, cạnh chẵn cho encoder.
+static void fit_size(int sw, int sh, int width, int fw, int fh, int& dw, int& dh) {
+    dw = std::min(width ? width : sw, sw), dh = (int)((int64_t)sh * dw / sw);
+    if (fw > 0 && fh > 0 && (dw > fw || dh > fh)) {
+        double s = std::min((double)fw / dw, (double)fh / dh);
+        dw = (int)(dw * s), dh = (int)(dh * s);
+    }
+    dw &= ~1, dh &= ~1;
+}
+
+// Chế độ màn hình PC khớp TV (TV bật "Khớp độ phân giải TV"): đúng fw×fh nếu có, không thì chế độ lớn nhất cùng tỉ lệ
+// và không lớn hơn TV; tần số gần tần số đang dùng nhất. -1 = không có chế độ hợp.
+struct Mode { int w, h, hz; };
+static int pick_mode(const std::vector<Mode>& ms, int cur_hz, int fw, int fh) {
+    int best = -1;
+    auto better = [&](const Mode& a, const Mode& b) {
+        if ((int64_t)a.w * a.h != (int64_t)b.w * b.h) return (int64_t)a.w * a.h > (int64_t)b.w * b.h;
+        return std::abs(a.hz - cur_hz) < std::abs(b.hz - cur_hz);
+    };
+    for (int i = 0; i < (int)ms.size(); i++) {
+        auto& m = ms[i];
+        if (m.w > fw || m.h > fh || (int64_t)m.w * fh != (int64_t)m.h * fw) continue;
+        if (best < 0 || better(m, ms[best])) best = i;
+    }
+    return best;
+}
+// Đổi tạm (CDS_FULLSCREEN: không ghi registry, khởi động lại là về như cũ); trả "WxH@Hz" hoặc rỗng nếu không đổi được.
+static string set_mode(const wchar_t* dev, int fw, int fh) {
+    DEVMODEW cur{}, dm{};
+    cur.dmSize = dm.dmSize = sizeof dm;
+    if (!EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, &cur)) return "";
+    std::vector<Mode> ms;
+    std::vector<DEVMODEW> all;
+    for (DWORD i = 0; EnumDisplaySettingsW(dev, i, &dm); i++)
+        if (dm.dmBitsPerPel == 32) ms.push_back({(int)dm.dmPelsWidth, (int)dm.dmPelsHeight, (int)dm.dmDisplayFrequency}), all.push_back(dm);
+    int i = pick_mode(ms, (int)cur.dmDisplayFrequency, fw, fh);
+    if (i < 0) return "";
+    if (ms[i].w == (int)cur.dmPelsWidth && ms[i].h == (int)cur.dmPelsHeight) return "";
+    DEVMODEW m = all[i];
+    m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    if (ChangeDisplaySettingsExW(dev, &m, nullptr, CDS_FULLSCREEN, nullptr) != DISP_CHANGE_SUCCESSFUL) return "";
+    return std::to_string(ms[i].w) + "x" + std::to_string(ms[i].h) + "@" + std::to_string(ms[i].hz);
 }
 
 // ======================= Mã hoá HEVC / H.264 (Media Foundation) =======================
@@ -2078,6 +2150,9 @@ struct Session {
     bool client_hevc = false;  // client báo giải mã được HEVC
     std::atomic<int> disp{-1}; // màn hình client muốn xem (TV làm màn hình phụ); -1 = theo cài đặt trên PC
     RECT mon{};                // màn hình đang phát trên desktop ảo (info_mu)
+    std::atomic<int> fitw{0}, fith{0};  // kích thước màn hình client (TV): phát vừa đúng, không để TV co giãn
+    std::atomic<bool> match{false};     // client muốn PC tạm đổi độ phân giải cho khớp (nét nhất)
+    std::wstring moded;                 // màn hình PC đã đổi chế độ (luồng hình), trả lại khi tắt hoặc hết phiên
     Gamepad pad;               // tay cầm ảo của TV, chỉ luồng đọc dùng
     // Đường hình UDP (app iPhone báo "udp"): khoá và mã phiên mới cho mỗi phiên, gửi cho iPhone trong TLS
     bool udp_want = false;
@@ -2092,7 +2167,13 @@ struct Session {
     Replay urep;
     ULONGLONG ulast = 0;                      // lúc nhận gói hợp lệ gần nhất; im 3 giây thì quay về TCP
     uint32_t fb_recv = 0, fb_fixed = 0, fb_lost = 0;  // iPhone báo (cộng dồn): mảnh nhận, mảnh dựng lại nhờ FEC, khung mất
-    ~Session() { SecureZeroMemory(ukey, sizeof ukey); }
+    ~Session() { SecureZeroMemory(ukey, sizeof ukey); restore_mode(); }
+    void restore_mode() {
+        if (moded.empty()) return;
+        ChangeDisplaySettingsExW(moded.c_str(), nullptr, nullptr, 0, nullptr);  // về chế độ lưu trong registry
+        logf("Trả lại độ phân giải cũ của màn hình PC");
+        moded.clear();
+    }
     bool udp_on() {
         std::lock_guard g(umu);
         return uvalid && GetTickCount64() - ulast < 3000 && useq < udp::MAXSEQ;
@@ -2130,7 +2211,18 @@ struct Session {
             logf("Không có màn hình %d nên phát màn hình chính. Muốn TV là màn hình phụ thì cài driver màn hình ảo (xem trang Chất lượng hình)", want + 1);
         else if (want > 0) SetCursorPos((cap.desk.left + cap.desk.right) / 2, (cap.desk.top + cap.desk.bottom) / 2);  // chuột sang màn hình đó
 
-        int dw = std::min(width ? width : cap.w, cap.w) & ~1, dh = (int)((int64_t)cap.h * dw / cap.w) & ~1;
+        if (!match && !moded.empty()) { restore_mode(); Sleep(300); if (!cap.init(want)) { stop = true; return; } }
+        if (match && fitw > 0 && moded.empty()) {
+            string md = set_mode(cap.name, fitw, fith);
+            if (!md.empty()) {
+                moded = cap.name;
+                logf("Tạm đổi màn hình PC sang %s cho khớp TV (hết phiên thì trả lại)", md.c_str());
+                Sleep(300);
+                if (!cap.init(want)) { stop = true; return; }
+            } else if (cap.w != fitw || cap.h != fith) logf("Màn hình PC không có chế độ hợp với TV %dx%d, giữ nguyên", fitw.load(), fith.load());
+        }
+        int dw, dh;
+        fit_size(cap.w, cap.h, width, fitw, fith, dw, dh);
         bool want_hevc = g_hevc && client_hevc;
         if (!enc.init(dw, dh, fps, mbps, 0, want_hevc) && !(want_hevc && enc.init(dw, dh, fps, mbps))) {
             logf("Không mở được encoder");
@@ -2379,6 +2471,10 @@ struct Session {
         client_hevc = hv != string::npos && m.compare(hv, 4, "true") == 0;
         double dv;
         if (jnum(m, "disp", dv) && dv >= 0 && dv < 16) disp = (int)dv;
+        double fw, fh;
+        if (jnum(m, "fw", fw) && jnum(m, "fh", fh) && fw >= 320 && fh >= 240 && fw <= 7680 && fh <= 4320) fitw = (int)fw, fith = (int)fh;
+        size_t mv = jfind(m, "match");
+        match = mv != string::npos && m.compare(mv, 4, "true") == 0;
         size_t uv = jfind(m, "udp");
         udp_want = g_udp != INVALID_SOCKET && uv != string::npos && m.compare(uv, 4, "true") == 0;
         bool local = is_private(peer);
@@ -2461,6 +2557,7 @@ struct Session {
                 }
                 double dv;
                 if (jnum(m, "disp", dv) && dv >= 0 && dv < 16) disp = (int)dv, restart = true;  // TV đổi màn hình phát
+                if (jnum(m, "match", dv)) match = dv != 0, restart = true;
             } else if (ty == "pad") {  // tay cầm của TV -> tay cầm Xbox ảo
                 vigem::Report r;
                 bool first = !pad.failed && !pad.serial;
@@ -4453,6 +4550,24 @@ static int self_test() {
     CHECK(adapt_bitrate(20, 20, 0.8, calm) == 14 && adapt_bitrate(2, 20, 0.9, calm) == 2);
     CHECK(adapt_bitrate(14, 20, 0.05, calm) == 14 && adapt_bitrate(14, 20, 0.05, calm) == 16);
     CHECK(adapt_bitrate(20, 20, 0.05, calm) == 20 && adapt_bitrate(14, 20, 0.3, calm) == 14 && calm == 0);
+    {  // thu nhỏ nội suy: sọc đen trắng 1 px thu còn nửa thì ra xám (lấy mẫu gần nhất ra toàn đen hoặc trắng)
+        std::vector<uint8_t> src(8 * 4 * 4), nv(4 * 2 * 3 / 2);
+        for (int i = 0; i < 32; i++) for (int c = 0; c < 3; c++) src[i * 4 + c] = (i % 2) ? 255 : 0;
+        bgra_to_nv12(src.data(), 8, 4, nv.data(), 4, 2);
+        CHECK(nv[0] > 100 && nv[0] < 160 && nv[5] > 100 && nv[5] < 160);
+        bgra_to_nv12(src.data(), 8, 4, std::vector<uint8_t>(8 * 4 * 3 / 2).data(), 8, 4);  // cùng cỡ: không đọc lố
+        int dw, dh;
+        fit_size(1920, 1200, 1920, 1920, 1080, dw, dh);
+        CHECK(dw == 1728 && dh == 1080);
+        fit_size(2560, 1440, 0, 0, 0, dw, dh);
+        CHECK(dw == 2560 && dh == 1440);
+        fit_size(1920, 1080, 1280, 3840, 2160, dw, dh);
+        CHECK(dw == 1280 && dh == 720);
+        std::vector<Mode> ms{{1920, 1200, 144}, {1920, 1080, 60}, {1920, 1080, 144}, {1280, 720, 60}, {2560, 1440, 60}};
+        CHECK(pick_mode(ms, 144, 1920, 1080) == 2);
+        CHECK(pick_mode(ms, 144, 3840, 2160) == 4);  // TV 4K, PC không có 4K: lớn nhất cùng tỉ lệ
+        CHECK(pick_mode(ms, 60, 1280, 1024) == -1);
+    }
     CHECK(is_tailscale("100.100.1.2") && !is_tailscale("100.20.1.1") && !is_tailscale("192.168.0.103"));
     // Màu: trắng -> Y 235, đen -> Y 16, xám -> U/V 128
     std::vector<uint8_t> px = {255, 255, 255, 0, 0, 0, 0, 0, 128, 128, 128, 0, 128, 128, 128, 0}, nv(6);

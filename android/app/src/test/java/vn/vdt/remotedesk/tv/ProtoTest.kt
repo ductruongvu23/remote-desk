@@ -64,4 +64,15 @@ class ProtoTest {
         assertEquals("", Proto.normalize("  "))
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", Proto.sha256("abc".toByteArray()))
     }
+
+    @Test fun versions() {
+        assertEquals(10600, Proto.versionCode("v1.6.0"))
+        assertEquals(10501, Proto.versionCode("1.5.1"))
+        assertEquals(10200, Proto.versionCode("v1.2.0-beta.1"))
+        assertEquals(0, Proto.versionCode("dev"))
+        assertEquals(true, Proto.newer("v1.6.0", "1.5.1"))
+        assertEquals(false, Proto.newer("v1.5.1", "1.5.1"))
+        assertEquals(false, Proto.newer("v1.6.0", "1.0".replace("1.0", "dev")))
+        assertEquals(true, Proto.newer("v1.10.0", "1.9.9"))
+    }
 }

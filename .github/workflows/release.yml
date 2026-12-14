@@ -38,14 +38,21 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
-      - name: Unit test và build APK
+      - name: Unit test và build APK (ký khoá cố định để cập nhật cài đè được)
+        env:
+          RD_KEYSTORE_B64: ${{ secrets.RD_KEYSTORE_B64 }}
+          RD_KS_PASS: ${{ secrets.RD_KS_PASS }}
         run: |
           V=${GITHUB_REF_NAME#v}
-          gradle -p android --no-daemon -PappVersion=${V%%-*} testDebugUnitTest assembleDebug
+          test -n "$RD_KEYSTORE_B64" || { echo "::error::Thiếu secret RD_KEYSTORE_B64"; exit 1; }
+          echo "$RD_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/rd.jks"
+          RD_KEYSTORE="$RUNNER_TEMP/rd.jks" gradle -p android --no-daemon -PappVersion=${V%%-*} testDebugUnitTest assembleRelease
+          rm "$RUNNER_TEMP/rd.jks"
+          mv android/app/build/outputs/apk/release/app-release.apk app-debug.apk
       - uses: actions/upload-artifact@v4
         with:
           name: android
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: app-debug.apk
 
   windows:
     runs-on: windows-latest
@@ -112,7 +119,7 @@ jobs:
           **Tải về**
           - \`RemoteDesk-Windows-$TAG-Setup.exe\`: bộ cài cho PC (khuyên dùng). Không cần quyền quản trị, có lối tắt, gỡ trong Cài đặt > Ứng dụng.
           - \`RemoteDesk-Windows-$TAG.zip\`: bản không cần cài, app máy chủ cho PC (giải nén, chạy \`remote_host.exe\`, tạo tài khoản lần đầu). Giữ \`remote_desktop.html\` cùng thư mục.
-          - \`RemoteDesk-AndroidTV-$TAG.apk\`: app cho Android TV / Google TV (Android 8+), điều khiển bằng chuột, bàn phím cắm vào TV. Chép vào USB rồi cài trên TV.
+          - \`RemoteDesk-AndroidTV-$TAG.apk\`: app cho Android TV / Google TV (Android 8+), điều khiển bằng remote, chuột, bàn phím hoặc tay cầm cắm vào TV. Chép vào USB rồi cài trên TV; từ v1.6.0 app tự báo và cài bản mới (bản cũ hơn v1.6.0 phải gỡ một lần).
           - \`RemoteDesk-iOS-$TAG-unsigned.ipa\`: app iPhone chưa ký. Ký và cài bằng Sideloadly (Apple ID của bạn), hoặc AltStore.
 
           **Dùng lần đầu**

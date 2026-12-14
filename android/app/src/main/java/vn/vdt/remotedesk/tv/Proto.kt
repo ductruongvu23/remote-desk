@@ -123,5 +123,15 @@ object Proto {
     /** "192.168.1.6" -> "192.168.1.6:8443" */
     fun normalize(a: String): String = a.trim().let { if (it.isEmpty() || ':' in it) it else "$it:8443" }
 
+    /** "v1.6.0" / "1.6.0-beta.1" -> 10600 (versionCode của APK; so bản trên GitHub với bản đang cài). 0 nếu không đọc được. */
+    fun versionCode(v: String): Int {
+        val p = v.trim().removePrefix("v").substringBefore('-').split('.').map { it.toIntOrNull() ?: return 0 }
+        if (p.isEmpty() || p.size > 3 || p.any { it !in 0..99 }) return 0
+        return p.getOrElse(0) { 0 } * 10000 + p.getOrElse(1) { 0 } * 100 + p.getOrElse(2) { 0 }
+    }
+
+    /** Bản trên GitHub có mới hơn bản đang cài không (bản dev/không đọc được thì không báo). */
+    fun newer(remote: String, local: String): Boolean = versionCode(local).let { l -> l > 0 && versionCode(remote) > l }
+
     fun sha256(b: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
 }

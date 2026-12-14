@@ -4,11 +4,13 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Display
 import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -43,13 +45,15 @@ import kotlin.math.roundToInt
 
 /**
  * Xem và điều khiển PC: hình qua WebSocket + TLS (như app iPhone), chuột cắm vào TV được bắt (pointer capture) và gửi
- * chuyển động tương đối như Moonlight, bàn phím gửi theo tên phím của PC. Nút Quay lại của remote bấm 2 lần để thoát.
+ * chuyển động tương đối như Moonlight, bàn phím gửi theo tên phím của PC. Nút Quay lại của remote mở menu (cài đặt, game,
+ * ngắt kết nối). TV báo kích thước màn hình để PC phát vừa đúng; hình giữ tỉ lệ.
  * Tay cầm (Bluetooth/USB) tự nhận: gửi nguyên trạng thái nút và cần sang PC, PC cắm tay cầm Xbox ảo (ViGEmBus).
  * Có tay cầm thì mở màn chọn game kiểu Steam (game Steam/Epic trên PC); Select + Start hoặc nút Quay lại để mở lại.
  * Tay cầm có hai chế độ: Xbox (cho game) và Chuột (ở desktop Windows tay cầm Xbox không làm gì: cần trái di chuột,
  * A chuột trái, B chuột phải, cần phải cuộn). Mở game từ màn chọn game thì tự sang chế độ Xbox.
  */
 class StreamActivity : Activity() {
+    companion object { @Volatile var active = false }  // PadReceiver không mở màn đầu chồng lên khi đang điều khiển
     private lateinit var video: SurfaceView
     private lateinit var status: TextView
     private val ui = Handler(Looper.getMainLooper())
@@ -115,6 +119,7 @@ class StreamActivity : Activity() {
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        active = true
         addr = intent.getStringExtra("addr")!!
         user = intent.getStringExtra("user") ?: ""
         pass = intent.getStringExtra("pass") ?: ""
@@ -182,6 +187,7 @@ class StreamActivity : Activity() {
 
     override fun onDestroy() {
         leaving = true
+        active = false
         input.unregisterInputDeviceListener(padListener)
         ui.removeCallbacksAndMessages(null)
         ws?.close(1000, null)
@@ -213,6 +219,10 @@ class StreamActivity : Activity() {
                 prefs.getString("tok:$addr", null)?.let { auth.put("token", it) }
                 if (pass.isNotEmpty()) auth.put("user", user).put("pass", pass)
                 if (prefs.getBoolean("disp2", false)) auth.put("disp", 1)  // TV là màn hình thứ 2 của PC
+                // kích thước thật của màn TV: PC phát vừa đúng (hoặc đổi độ phân giải cho khớp) để TV không phải co giãn
+                val mode = (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY).mode
+                auth.put("fw", maxOf(mode.physicalWidth, mode.physicalHeight)).put("fh", minOf(mode.physicalWidth, mode.physicalHeight))
+                if (prefs.getBoolean("match", false)) auth.put("match", true)
                 s.send(auth.toString())
             }
             override fun onMessage(s: WebSocket, text: String) { ui.post { handle(JSONObject(text)) } }
@@ -267,11 +277,22 @@ class StreamActivity : Activity() {
             "locked" -> fatal("Nhập sai quá nhiều lần nên PC tạm khoá địa chỉ này. Thử lại sau vài phút.")
             "pong" -> {
                 m.optLong("c").takeIf { it > 0 }?.let { lastPing = SystemClock.elapsedRealtime() - it }
+                m.optJSONArray("size")?.let { fitVideo(it.optInt(0), it.optInt(1)) }
                 m.optJSONArray("q")?.let { a -> if (a.length() == 4) { q = IntArray(4) { a.optInt(it) }; if (libraryShown) fillSettings() } }
             }
         }
     }
     private var lastPing = 0L
+    private var vsize = 0 to 0
+
+    /** Giữ tỉ lệ hình của PC (16:10 trên TV 16:9 thì có viền đen), không kéo méo làm chữ nhoè. */
+    private fun fitVideo(w: Int, h: Int) {
+        val root = video.parent as View
+        if (w <= 0 || h <= 0 || (w to h) == vsize || root.width == 0) return
+        vsize = w to h
+        val s = minOf(root.width.toFloat() / w, root.height.toFloat() / h)
+        video.layoutParams = FrameLayout.LayoutParams((w * s).roundToInt(), (h * s).roundToInt(), Gravity.CENTER)
+    }
 
     private fun ended(code: Int) {
         if (leaving) return
@@ -438,6 +459,11 @@ class StreamActivity : Activity() {
             "Khung hình: " + (if (q[1] < 0) "…" else q[1]) to { quality("fps", next(fps, q[1])) },
             "Bitrate: " + (if (q[2] < 0) "…" else "${q[2]} Mbps") to { quality("mbps", next(mbps, q[2])) },
             "Mã hoá: " + (if (q[3] == 1) "HEVC" else "H.264") to { quality("hevc", if (q[3] == 1) 0 else 1) },
+            "Khớp độ phân giải TV: " + (if (prefs.getBoolean("match", false)) "Bật" else "Tắt") to {
+                val on = !prefs.getBoolean("match", false)
+                prefs.edit().putBoolean("match", on).apply()
+                quality("match", if (on) 1 else 0)
+            },
             "Màn hình: " + (if (disp2) "Thứ 2" else "Chính") to {
                 prefs.edit().putBoolean("disp2", !disp2).apply()
                 quality("disp", if (disp2) 0 else 1)
