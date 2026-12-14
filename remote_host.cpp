@@ -1972,9 +1972,14 @@ struct Gamepad {
         return serial != 0;
     }
     bool send(const vigem::Report& r) {
+        bool fresh = !serial;
         if (!serial && (failed || !plug())) return failed = true, false;
         vigem::Submit x{sizeof x, serial, r};
-        return io(vigem::XUSB_SUBMIT, &x, sizeof x);
+        for (int i = 0; i < (fresh ? 20 : 1); i++) {  // vừa cắm: bus cần chút thời gian mới nhận báo cáo đầu (đo được lỗi 259)
+            if (io(vigem::XUSB_SUBMIT, &x, sizeof x)) return true;
+            Sleep(25);
+        }
+        return false;
     }
     ~Gamepad() {  // đóng handle thì bus cũng tự rút, rút trước cho game thấy ngay
         if (serial) {
@@ -2454,6 +2459,8 @@ struct Session {
                     int iv = grp == 3 ? (v != 0) : (int)v;
                     if (quality_ok(grp, iv) && g_hwnd) PostMessageW(g_hwnd, WM_APP_SET, grp, iv);  // áp dụng, lưu, phát lại ở luồng giao diện
                 }
+                double dv;
+                if (jnum(m, "disp", dv) && dv >= 0 && dv < 16) disp = (int)dv, restart = true;  // TV đổi màn hình phát
             } else if (ty == "pad") {  // tay cầm của TV -> tay cầm Xbox ảo
                 vigem::Report r;
                 bool first = !pad.failed && !pad.serial;

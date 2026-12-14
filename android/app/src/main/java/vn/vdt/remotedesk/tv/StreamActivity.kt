@@ -45,7 +45,9 @@ import kotlin.math.roundToInt
  * Xem và điều khiển PC: hình qua WebSocket + TLS (như app iPhone), chuột cắm vào TV được bắt (pointer capture) và gửi
  * chuyển động tương đối như Moonlight, bàn phím gửi theo tên phím của PC. Nút Quay lại của remote bấm 2 lần để thoát.
  * Tay cầm (Bluetooth/USB) tự nhận: gửi nguyên trạng thái nút và cần sang PC, PC cắm tay cầm Xbox ảo (ViGEmBus).
- * Có tay cầm thì mở màn chọn game kiểu Steam (game Steam/Epic trên PC); Select + Start để mở lại.
+ * Có tay cầm thì mở màn chọn game kiểu Steam (game Steam/Epic trên PC); Select + Start hoặc nút Quay lại để mở lại.
+ * Tay cầm có hai chế độ: Xbox (cho game) và Chuột (ở desktop Windows tay cầm Xbox không làm gì: cần trái di chuột,
+ * A chuột trái, B chuột phải, cần phải cuộn). Mở game từ màn chọn game thì tự sang chế độ Xbox.
  */
 class StreamActivity : Activity() {
     private lateinit var video: SurfaceView
@@ -59,7 +61,6 @@ class StreamActivity : Activity() {
     private var pass = ""
     private var live = false
     private var leaving = false
-    private var backAt = 0L
     private var accX = 0f
     private var accY = 0f
     // tay cầm: nút (bit XInput), D-pad dạng trục, cần, cò
@@ -70,6 +71,29 @@ class StreamActivity : Activity() {
     private var trigKey = IntArray(2)
     private var lastPad = ""
     private var libraryShown = false
+    private var padMouse = true  // tay cầm làm chuột (desktop) hay tay cầm Xbox (game)
+    private var mouseAcc = FloatArray(3)
+    private var q = intArrayOf(-1, -1, -1, -1)  // chất lượng PC báo trong pong: độ phân giải, khung/s, Mbps, HEVC
+    private lateinit var settings: LinearLayout
+    private val mouseTick = object : Runnable {
+        override fun run() {  // cần trái di chuột (bình phương để chỉnh nhỏ cho chính xác), cần phải cuộn
+            if (padMouse && live && !libraryShown) {
+                val f = { v: Int -> (v / 32767f).let { it * kotlin.math.abs(it) } }
+                mouseAcc[0] += f(sticks[0]) * 22
+                mouseAcc[1] -= f(sticks[1]) * 22
+                mouseAcc[2] += f(sticks[3]) * 40
+                val dx = mouseAcc[0].toInt()
+                val dy = mouseAcc[1].toInt()
+                if (dx != 0 || dy != 0) {
+                    mouseAcc[0] -= dx; mouseAcc[1] -= dy
+                    send(JSONObject().put("t", "r").put("dx", dx).put("dy", dy))
+                }
+                val w = mouseAcc[2].toInt()
+                if (kotlin.math.abs(w) >= 20) { mouseAcc[2] -= w; send(JSONObject().put("t", "w").put("dy", w)) }
+            }
+            ui.postDelayed(this, 16)
+        }
+    }
     private lateinit var library: LinearLayout
     private lateinit var tiles: LinearLayout
     private val input by lazy { getSystemService(Context.INPUT_SERVICE) as InputManager }
@@ -124,11 +148,13 @@ class StreamActivity : Activity() {
                 setPadding((48 * dp).toInt(), 0, 0, 0)
             })
             addView(TextView(context).apply {
-                text = "A: mở game   B: về màn hình PC   Select + Start: mở lại màn này"
+                text = "A: chọn   B hoặc Quay lại: về màn hình PC   Select + Start hoặc Quay lại: mở lại menu này"
                 textSize = 16f
                 setTextColor(0xFFA1A1A6.toInt())
                 setPadding((48 * dp).toInt(), (4 * dp).toInt(), 0, 0)
             })
+            settings = LinearLayout(context).apply { setPadding((48 * dp).toInt(), (16 * dp).toInt(), (48 * dp).toInt(), 0) }
+            addView(HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(settings) })
             addView(HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(tiles) })
         }
         setContentView(FrameLayout(this).apply {
@@ -138,6 +164,8 @@ class StreamActivity : Activity() {
             addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         })
         input.registerInputDeviceListener(padListener, ui)
+        padMouse = prefs.getBoolean("padMouse", true)
+        ui.post(mouseTick)
         video.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) {
                 decoder = Decoder(h.surface) { send(JSONObject().put("t", "key")) }
@@ -237,7 +265,10 @@ class StreamActivity : Activity() {
             }
             "noaccount" -> fatal("PC chưa có tài khoản. Mở Remote Desk trên PC và bấm \"Tạo tài khoản\".")
             "locked" -> fatal("Nhập sai quá nhiều lần nên PC tạm khoá địa chỉ này. Thử lại sau vài phút.")
-            "pong" -> m.optLong("c").takeIf { it > 0 }?.let { lastPing = SystemClock.elapsedRealtime() - it }
+            "pong" -> {
+                m.optLong("c").takeIf { it > 0 }?.let { lastPing = SystemClock.elapsedRealtime() - it }
+                m.optJSONArray("q")?.let { a -> if (a.length() == 4) { q = IntArray(4) { a.optInt(it) }; if (libraryShown) fillSettings() } }
+            }
         }
     }
     private var lastPing = 0L
@@ -330,7 +361,14 @@ class StreamActivity : Activity() {
             Proto.stick(axis(e, MotionEvent.AXIS_Z)), Proto.stick(-axis(e, MotionEvent.AXIS_RZ)))
         trig = intArrayOf(Proto.trigger(maxOf(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE))),
             Proto.trigger(maxOf(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS))))
-        padHat = Proto.hat(e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y))
+        val hat = Proto.hat(e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y))
+        if (padMouse) {  // D-pad dạng trục -> phím mũi tên
+            for ((bit, k) in listOf(1 to "UP", 2 to "DOWN", 4 to "LEFT", 8 to "RIGHT"))
+                if ((hat xor padHat) and bit != 0) key(k, hat and bit != 0)
+            padHat = hat
+            return true
+        }
+        padHat = hat
         sendPad()
         return true
     }
@@ -353,9 +391,13 @@ class StreamActivity : Activity() {
                     return true
                 }
                 padKeys = if (down) padKeys or bit else padKeys and bit.inv()
+                if (padMouse) {
+                    Proto.padMouseKey(e.keyCode)?.let { key(it, down) }
+                    return true
+                }
             }
         }
-        if (e.repeatCount == 0) sendPad()
+        if (!padMouse && e.repeatCount == 0) sendPad()
         return true
     }
 
@@ -365,8 +407,49 @@ class StreamActivity : Activity() {
         libraryShown = true
         library.visibility = View.VISIBLE
         if (tiles.childCount == 0) fillLibrary(null)
+        fillSettings()
         tiles.getChildAt(0)?.requestFocus()
         send(JSONObject().put("t", "games"))
+    }
+
+    private fun setPadMouse(on: Boolean) {
+        if (on == padMouse) return
+        padMouse = on
+        prefs.edit().putBoolean("padMouse", on).apply()
+        padKeys = 0; padHat = 0
+        if (!on) lastPad = "" else sendPad()  // sang chuột: nhả hết nút của tay cầm Xbox
+    }
+
+    private fun quality(k: String, v: Int) = send(JSONObject().put("t", "quality").put(k, v))
+
+    /** Hàng cài đặt trên menu: bấm để đổi sang mức kế tiếp, PC áp dụng ngay (không cần nối lại). */
+    private fun fillSettings() {
+        val focusedIdx = settings.indexOfChild(settings.findFocus())
+        settings.removeAllViews()
+        val res = intArrayOf(0, 1280, 1920, 2560, 3840)
+        val fps = intArrayOf(30, 60, 90, 120, 144)
+        val mbps = intArrayOf(5, 10, 20, 30, 50, 80)
+        val next = { list: IntArray, cur: Int -> list.firstOrNull { it > cur } ?: list[0] }
+        val resName = { w: Int -> when (w) { 0 -> "Gốc"; 1280 -> "720p"; 1920 -> "1080p"; 2560 -> "1440p"; 3840 -> "4K"; -1 -> "…"; else -> "${w}px" } }
+        val disp2 = prefs.getBoolean("disp2", false)
+        val items = listOf<Pair<String, () -> Unit>>(
+            "Tay cầm: " + (if (padMouse) "Chuột" else "Xbox (game)") to { setPadMouse(!padMouse) },
+            "Độ phân giải: " + resName(q[0]) to { quality("w", if (q[0] == 0) res[1] else if (q[0] >= 3840) 0 else next(res, q[0])) },
+            "Khung hình: " + (if (q[1] < 0) "…" else q[1]) to { quality("fps", next(fps, q[1])) },
+            "Bitrate: " + (if (q[2] < 0) "…" else "${q[2]} Mbps") to { quality("mbps", next(mbps, q[2])) },
+            "Mã hoá: " + (if (q[3] == 1) "HEVC" else "H.264") to { quality("hevc", if (q[3] == 1) 0 else 1) },
+            "Màn hình: " + (if (disp2) "Thứ 2" else "Chính") to {
+                prefs.edit().putBoolean("disp2", !disp2).apply()
+                quality("disp", if (disp2) 0 else 1)
+            },
+        )
+        for ((label, act) in items) settings.addView(android.widget.Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 18f
+            setOnClickListener { act(); ui.postDelayed({ if (libraryShown) fillSettings() }, 400); fillSettings() }
+        })
+        if (focusedIdx >= 0) settings.getChildAt(focusedIdx)?.requestFocus()
     }
 
     private fun hideLibrary() {
@@ -386,6 +469,7 @@ class StreamActivity : Activity() {
             val name = g.getString("name")
             tiles.addView(tile(name, if (g.optBoolean("art")) id else null) {
                 send(JSONObject().put("t", "launch").put("id", id))
+                setPadMouse(false)  // vào game: tay cầm thành tay cầm Xbox
                 Toast.makeText(this, "Đang mở $name trên PC…", Toast.LENGTH_SHORT).show()
                 hideLibrary()
             })
@@ -454,16 +538,8 @@ class StreamActivity : Activity() {
             return super.dispatchKeyEvent(e)
         }
         if (padKey(e)) return true
-        if (e.keyCode == KeyEvent.KEYCODE_BACK) {  // nút Quay lại của remote (bàn phím có Esc riêng)
-            if (e.action == KeyEvent.ACTION_UP) {
-                val now = SystemClock.elapsedRealtime()
-                if (now - backAt < 2000) finish()
-                else {
-                    backAt = now
-                    Toast.makeText(this, "Bấm Quay lại lần nữa để thoát" + if (lastPing > 0) " (ping $lastPing ms)" else "",
-                        Toast.LENGTH_SHORT).show()
-                }
-            }
+        if (e.keyCode == KeyEvent.KEYCODE_BACK) {  // nút Quay lại của remote: mở menu (cài đặt, game, ngắt kết nối)
+            if (e.action == KeyEvent.ACTION_UP) showLibrary()
             return true
         }
         val name = Proto.keyName(e.keyCode) ?: return super.dispatchKeyEvent(e)

@@ -70,7 +70,7 @@ object Proto {
 
     /** Nút tay cầm -> bit nút XInput của tay cầm Xbox ảo trên PC (ViGEmBus); 0 nếu không phải nút tay cầm. */
     fun padButton(code: Int): Int = when (code) {
-        KeyEvent.KEYCODE_BUTTON_A -> 0x1000
+        KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER -> 0x1000  // vài tay cầm báo nút A là DPAD_CENTER
         KeyEvent.KEYCODE_BUTTON_B -> 0x2000
         KeyEvent.KEYCODE_BUTTON_X -> 0x4000
         KeyEvent.KEYCODE_BUTTON_Y -> 0x8000
@@ -86,6 +86,24 @@ object Proto {
         KeyEvent.KEYCODE_DPAD_LEFT -> 0x0004
         KeyEvent.KEYCODE_DPAD_RIGHT -> 0x0008
         else -> 0
+    }
+
+    /** Tay cầm ở chế độ chuột: nút -> phím/chuột của PC. */
+    fun padMouseKey(code: Int): String? = when (code) {
+        KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER -> "LMB"
+        KeyEvent.KEYCODE_BUTTON_B -> "RMB"
+        KeyEvent.KEYCODE_BUTTON_X -> "ENTER"
+        KeyEvent.KEYCODE_BUTTON_Y -> "ESC"
+        KeyEvent.KEYCODE_BUTTON_THUMBL -> "MMB"
+        KeyEvent.KEYCODE_BUTTON_L1 -> "PGUP"
+        KeyEvent.KEYCODE_BUTTON_R1 -> "PGDN"
+        KeyEvent.KEYCODE_BUTTON_START -> "WIN"
+        KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_BACK -> "TAB"
+        KeyEvent.KEYCODE_DPAD_UP -> "UP"
+        KeyEvent.KEYCODE_DPAD_DOWN -> "DOWN"
+        KeyEvent.KEYCODE_DPAD_LEFT -> "LEFT"
+        KeyEvent.KEYCODE_DPAD_RIGHT -> "RIGHT"
+        else -> null
     }
 
     /** Cần analog -1..1 -> -32768..32767 (trục dọc phải đảo trước khi gọi: Android lên là âm, XInput lên là dương). */

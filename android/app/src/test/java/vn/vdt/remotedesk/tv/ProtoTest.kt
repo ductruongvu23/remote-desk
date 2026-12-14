@@ -53,6 +53,9 @@ class ProtoTest {
         assertEquals(0, Proto.hat(0.1f, 0f))
         assertEquals("192.168.1.6" to 8443, Proto.hostPort("192.168.1.6:8443"))
         assertNull(Proto.hostPort("abc"))
+        assertEquals("LMB", Proto.padMouseKey(KeyEvent.KEYCODE_BUTTON_A))
+        assertEquals("RMB", Proto.padMouseKey(KeyEvent.KEYCODE_BUTTON_B))
+        assertNull(Proto.padMouseKey(KeyEvent.KEYCODE_W))
     }
 
     @Test fun address() {
