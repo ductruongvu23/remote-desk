@@ -40,6 +40,21 @@ class ProtoTest {
         assertArrayEquals(idr, frame)
     }
 
+    @Test fun gamepad() {  // bit XInput khớp XUSB_BUTTON của ViGEm (PC: pad_report)
+        assertEquals(0x1000, Proto.padButton(KeyEvent.KEYCODE_BUTTON_A))
+        assertEquals(0x0020, Proto.padButton(KeyEvent.KEYCODE_BUTTON_SELECT))
+        assertEquals(0x0008, Proto.padButton(KeyEvent.KEYCODE_DPAD_RIGHT))
+        assertEquals(0, Proto.padButton(KeyEvent.KEYCODE_W))
+        assertEquals(32767, Proto.stick(2f))
+        assertEquals(-32767, Proto.stick(-1f))
+        assertEquals(255, Proto.trigger(1f))
+        assertEquals(0, Proto.trigger(-0.2f))
+        assertEquals(1 or 8, Proto.hat(1f, -1f))
+        assertEquals(0, Proto.hat(0.1f, 0f))
+        assertEquals("192.168.1.6" to 8443, Proto.hostPort("192.168.1.6:8443"))
+        assertNull(Proto.hostPort("abc"))
+    }
+
     @Test fun address() {
         assertEquals("192.168.1.6:8443", Proto.normalize(" 192.168.1.6 "))
         assertEquals("nha.duckdns.org:9000", Proto.normalize("nha.duckdns.org:9000"))

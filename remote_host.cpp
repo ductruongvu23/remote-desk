@@ -28,6 +28,8 @@
 #include <security.h>
 #include <windns.h>
 #include <commctrl.h>
+#include <winioctl.h>
+#include <setupapi.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <gdiplus.h>
@@ -70,7 +72,8 @@ static bool quality_ok(int grp, int v) {
     return grp == 0 ? v == 0 || (v >= 640 && v <= 3840) : grp == 1 ? v >= 10 && v <= 144 : grp == 2 ? v >= 1 && v <= 150 : true;
 }
 static int g_port = 8443;
-static std::atomic<bool> g_hevc{true}, g_remote{false};  // mã hoá HEVC; cho vào từ Internet (mở cổng router)
+static std::atomic<bool> g_hevc{true}, g_remote{false};
+static std::atomic<int> g_disp{0};  // màn hình phát: 0 chính, 1 màn hình thứ hai...  // mã hoá HEVC; cho vào từ Internet (mở cổng router)
 static std::wstring g_dir;  // thư mục chứa exe
 static CredHandle g_cred;
 static PCCERT_CONTEXT g_cert;
@@ -157,29 +160,47 @@ struct Capture {
     bool visible = false;
     int px0 = 0, py0 = 0, px1 = 0, py1 = 0;  // vùng đã vẽ con trỏ
 
-    // shortcut: chỉ màn hình chính, không xoay; cần đa màn hình thì cho chọn output.
-    bool init() {
+    RECT desk{};  // vị trí màn hình đang chụp trên desktop ảo (màn hình phụ có toạ độ khác 0)
+
+    // disp: 0 = màn hình chính, 1, 2... = các màn hình khác xếp từ trái sang phải (màn hình ảo cho TV cũng tính).
+    // Không có màn hình đó thì chụp màn hình chính. shortcut: không xoay theo màn hình dọc.
+    bool init(int disp = 0) {
         dup.Reset(); staging.Reset(); ctx.Reset(); dev.Reset();
         ComPtr<IDXGIFactory1> f;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return false;
+        std::vector<std::pair<ComPtr<IDXGIAdapter1>, ComPtr<IDXGIOutput>>> outs;
         ComPtr<IDXGIAdapter1> a;
         for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
             ComPtr<IDXGIOutput> o;
-            for (UINT j = 0; a->EnumOutputs(j, &o) != DXGI_ERROR_NOT_FOUND; j++) {
-                DXGI_OUTPUT_DESC od;
-                o->GetDesc(&od);
-                if (od.DesktopCoordinates.left || od.DesktopCoordinates.top) continue;
-                ComPtr<IDXGIOutput1> o1;
-                if (FAILED(o.As(&o1)) ||
-                    FAILED(D3D11CreateDevice(a.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
-                                             &dev, nullptr, &ctx)) ||
-                    FAILED(o1->DuplicateOutput(dev.Get(), &dup)))
-                    return false;
-                w = od.DesktopCoordinates.right, h = od.DesktopCoordinates.bottom;
-                return true;
-            }
+            for (UINT j = 0; a->EnumOutputs(j, &o) != DXGI_ERROR_NOT_FOUND; j++) outs.push_back({a, o});
         }
-        return false;
+        auto rect = [](auto& p) { DXGI_OUTPUT_DESC d; p.second->GetDesc(&d); return d.DesktopCoordinates; };
+        std::stable_sort(outs.begin(), outs.end(), [&](auto& x, auto& y) {
+            RECT a = rect(x), b = rect(y);
+            bool pa = !a.left && !a.top, pb = !b.left && !b.top;
+            return pa != pb ? pa : a.left < b.left;
+        });
+        if (outs.empty()) return false;
+        auto& [ad, out] = outs[disp >= 0 && disp < (int)outs.size() ? disp : 0];
+        ComPtr<IDXGIOutput1> o1;
+        if (FAILED(out.As(&o1)) ||
+            FAILED(D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) ||
+            FAILED(o1->DuplicateOutput(dev.Get(), &dup)))
+            return false;
+        desk = rect(outs[disp >= 0 && disp < (int)outs.size() ? disp : 0]);
+        w = desk.right - desk.left, h = desk.bottom - desk.top;
+        return true;
+    }
+    static int count() {  // số màn hình đang bật
+        ComPtr<IDXGIFactory1> f;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return 0;
+        int n = 0;
+        ComPtr<IDXGIAdapter1> a;
+        for (UINT i = 0; f->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; i++) {
+            ComPtr<IDXGIOutput> o;
+            for (UINT j = 0; a->EnumOutputs(j, &o) != DXGI_ERROR_NOT_FOUND; j++) n++;
+        }
+        return n;
     }
     // 1 = có thay đổi (hình hoặc chuột), 0 = hết giờ, -1 = mất quyền (cần init lại)
     int grab(UINT timeout_ms) {
@@ -567,14 +588,23 @@ static bool combo(string keys, bool down, std::vector<INPUT>& out) {
     out.insert(out.end(), v.begin(), v.end());
     return true;
 }
-static bool translate(const string& m, std::vector<INPUT>& out) {
+// mon: màn hình đang phát khi không phải màn hình chính (toạ độ trên desktop ảo)
+static bool translate(const string& m, std::vector<INPUT>& out, const RECT* mon = nullptr) {
     string t, s;
     double x, y, d;
     if (!jstr(m, "t", t)) return false;
     if (t == "k") return jstr(m, "keys", s) && jnum(m, "d", d) && combo(s, d != 0, out);
-    if (t == "m" && jnum(m, "x", x) && jnum(m, "y", y)) {  // tuyệt đối 0..1 trên màn hình chính (đúng vùng đang phát)
-        out.push_back(mouse_in(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, lround(std::clamp(x, 0.0, 1.0) * 65535),
-                               lround(std::clamp(y, 0.0, 1.0) * 65535)));
+    if (t == "m" && jnum(m, "x", x) && jnum(m, "y", y)) {  // tuyệt đối 0..1 trên vùng đang phát
+        x = std::clamp(x, 0.0, 1.0), y = std::clamp(y, 0.0, 1.0);
+        if (mon && (mon->left || mon->top)) {  // màn hình phụ: quy ra desktop ảo (gồm mọi màn hình)
+            int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            int vw = std::max(2, GetSystemMetrics(SM_CXVIRTUALSCREEN)), vh = std::max(2, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            double px = mon->left + x * (mon->right - mon->left - 1), py = mon->top + y * (mon->bottom - mon->top - 1);
+            out.push_back(mouse_in(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                                   lround((px - vx) * 65535 / (vw - 1)), lround((py - vy) * 65535 / (vh - 1))));
+            return true;
+        }
+        out.push_back(mouse_in(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, lround(x * 65535), lround(y * 65535)));
         return true;
     }
     if (t == "r" && jnum(m, "dx", x) && jnum(m, "dy", y)) return out.push_back(mouse_in(MOUSEEVENTF_MOVE, lround(x), lround(y))), true;
@@ -1884,6 +1914,150 @@ static bool same_addr(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
 }
 
+// ======================= Tay cầm ảo (ViGEmBus) =======================
+// TV gửi trạng thái tay cầm {"t":"pad","b":nút XInput,"lt","rt":0..255,"lx","ly","rx","ry":-32768..32767}. PC cắm một tay cầm
+// Xbox 360 ảo qua driver ViGEmBus (người dùng tự cài, có chữ ký) bằng IOCTL trực tiếp; cấu trúc theo
+// ViGEmClient include/ViGEm/km/BusShared.h. Game nào nhận tay cầm Xbox (XInput) là nhận tay cầm của TV.
+namespace vigem {
+const GUID BUS = {0x96E42B22, 0xF5E9, 0x42F8, {0xB0, 0x43, 0xED, 0x0F, 0x93, 0x2F, 0x01, 0x4F}};
+constexpr DWORD io(int i) { return CTL_CODE(FILE_DEVICE_BUS_EXTENDER, 0x801 + i, METHOD_BUFFERED, FILE_WRITE_DATA); }
+constexpr DWORD PLUGIN = io(0), UNPLUG = io(1), CHECK_VERSION = io(2), WAIT_READY = io(3), XUSB_SUBMIT = io(0x201);
+struct Report { USHORT buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; };
+struct Submit { ULONG size, serial; Report r; };
+struct Plugin { ULONG size, serial; INT type; USHORT vid, pid; };
+struct Serial { ULONG size, serial; };  // UNPLUG, WAIT_DEVICE_READY; CHECK_VERSION cùng dạng (size, version)
+static_assert(sizeof(Report) == 12 && sizeof(Submit) == 20 && sizeof(Plugin) == 16);
+}  // namespace vigem
+static bool pad_report(const string& m, vigem::Report& r) {
+    double b, v;
+    if (!jnum(m, "b", b)) return false;
+    auto ax = [&](const char* k) { return jnum(m, k, v) ? (SHORT)std::clamp(v, -32768.0, 32767.0) : (SHORT)0; };
+    auto tr = [&](const char* k) { return jnum(m, k, v) ? (BYTE)std::clamp(v, 0.0, 255.0) : (BYTE)0; };
+    r = {(USHORT)std::clamp(b, 0.0, 65535.0), tr("lt"), tr("rt"), ax("lx"), ax("ly"), ax("rx"), ax("ry")};
+    return true;
+}
+struct Gamepad {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ULONG serial = 0;
+    bool failed = false;  // không có ViGEmBus: chỉ thử một lần mỗi phiên
+    bool io(DWORD code, void* in, DWORD n) {
+        DWORD got;
+        return DeviceIoControl(h, code, in, n, nullptr, 0, &got, nullptr);
+    }
+    bool plug() {
+        HDEVINFO di = SetupDiGetClassDevsW(&vigem::BUS, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (di == INVALID_HANDLE_VALUE) return false;
+        SP_DEVICE_INTERFACE_DATA id{sizeof id};
+        for (DWORD i = 0; h == INVALID_HANDLE_VALUE && SetupDiEnumDeviceInterfaces(di, nullptr, &vigem::BUS, i, &id); i++) {
+            DWORD need = 0;
+            SetupDiGetDeviceInterfaceDetailW(di, &id, nullptr, 0, &need, nullptr);
+            std::vector<BYTE> buf(std::max<DWORD>(need, sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)));
+            auto d = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)buf.data();
+            d->cbSize = sizeof *d;
+            if (!SetupDiGetDeviceInterfaceDetailW(di, &id, d, (DWORD)buf.size(), nullptr, nullptr)) continue;
+            h = CreateFileW(d->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            vigem::Serial ver{sizeof ver, 1};  // VIGEM_COMMON_VERSION
+            if (h != INVALID_HANDLE_VALUE && !io(vigem::CHECK_VERSION, &ver, sizeof ver)) CloseHandle(h), h = INVALID_HANDLE_VALUE;
+        }
+        SetupDiDestroyDeviceInfoList(di);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        for (ULONG s = 1; s <= 16 && !serial; s++) {  // chỗ trống đầu tiên trên bus
+            vigem::Plugin p{sizeof p, s, 0 /* Xbox 360 có dây */, 0, 0};
+            if (!io(vigem::PLUGIN, &p, sizeof p)) continue;
+            serial = s;
+            vigem::Serial w{sizeof w, s};
+            io(vigem::WAIT_READY, &w, sizeof w);  // bus cũ (< 1.17) không có lệnh này: bỏ qua lỗi
+        }
+        if (!serial) CloseHandle(h), h = INVALID_HANDLE_VALUE;
+        return serial != 0;
+    }
+    bool send(const vigem::Report& r) {
+        if (!serial && (failed || !plug())) return failed = true, false;
+        vigem::Submit x{sizeof x, serial, r};
+        return io(vigem::XUSB_SUBMIT, &x, sizeof x);
+    }
+    ~Gamepad() {  // đóng handle thì bus cũng tự rút, rút trước cho game thấy ngay
+        if (serial) {
+            vigem::Serial u{sizeof u, serial};
+            io(vigem::UNPLUG, &u, sizeof u);
+        }
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+};
+
+// ======================= Thư viện game (màn chọn game kiểu Steam trên TV) =======================
+// Game Steam (appmanifest_*.acf ở mọi thư viện, ảnh bìa trong appcache\librarycache) và Epic (Manifests\*.item thuộc mục games).
+// TV chỉ gửi mã game; PC dựng lại danh sách và chỉ mở game có trong đó, không mở đường dẫn tuỳ ý.
+struct Game { string id, name; std::wstring art, uri; };
+static std::vector<string> vdf_all(const string& s, const string& key) {  // mọi giá trị "khoá" "giá trị" trong file .vdf/.acf
+    std::vector<string> out;
+    string k = "\"" + key + "\"";
+    for (size_t p = s.find(k); p != string::npos; p = s.find(k, p + k.size())) {
+        size_t a = s.find_first_not_of(" \t", p + k.size());
+        if (a == string::npos || s[a] != '"') continue;
+        string v;
+        for (a++; a < s.size() && s[a] != '"'; a++) v += s[a] == '\\' && a + 1 < s.size() ? s[++a] : s[a];
+        out.push_back(v);
+    }
+    return out;
+}
+static std::vector<Game> list_games() {
+    namespace fs = std::filesystem;
+    std::vector<Game> g;
+    std::error_code ec;
+    wchar_t sp[MAX_PATH];
+    DWORD n = sizeof sp;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, sp, &n) == ERROR_SUCCESS) {
+        fs::path steam(sp), cache = steam / L"appcache" / L"librarycache";
+        g.push_back({"steam:bigpicture", "Steam Big Picture", L"", L"steam://open/bigpicture"});
+        auto libs = vdf_all(read_file((steam / L"steamapps" / L"libraryfolders.vdf").wstring()), "path");
+        if (libs.empty()) libs.push_back(utf8(steam.wstring()));
+        for (auto& lib : libs)
+            for (auto& e : fs::directory_iterator(fs::path(wide(lib)) / L"steamapps", ec)) {
+                if (e.path().filename().wstring().rfind(L"appmanifest_", 0) != 0) continue;
+                string acf = read_file(e.path().wstring());
+                auto id = vdf_all(acf, "appid"), name = vdf_all(acf, "name");
+                if (id.empty() || name.empty() || id[0] == "228980") continue;  // 228980: thư viện chung của Steam, không phải game
+                fs::path art = cache / wide(id[0]) / L"library_600x900.jpg";
+                if (!fs::exists(art, ec)) art = cache / wide(id[0] + "_library_600x900.jpg");
+                g.push_back({"steam:" + id[0], name[0], fs::exists(art, ec) ? art.wstring() : L"", L"steam://rungameid/" + wide(id[0])});
+            }
+    }
+    const wchar_t* pd = _wgetenv(L"ProgramData");
+    for (auto& e : fs::directory_iterator(fs::path(pd ? pd : L"C:\\ProgramData") / L"Epic\\EpicGamesLauncher\\Data\\Manifests", ec)) {
+        if (e.path().extension() != L".item") continue;
+        string j = read_file(e.path().wstring()), name, app, ns, item;
+        size_t c = j.find("\"AppCategories\"");
+        if (c == string::npos || j.find("\"games\"", c) > j.find(']', c)) continue;  // bỏ Unreal Engine, plugin
+        if (jstr(j, "DisplayName", name) && jstr(j, "AppName", app) && jstr(j, "CatalogNamespace", ns) && jstr(j, "CatalogItemId", item))
+            g.push_back({"epic:" + app, name, L"",
+                         wide("com.epicgames.launcher://apps/" + ns + "%3A" + item + "%3A" + app + "?action=launch&silent=true")});
+    }
+    std::stable_sort(g.begin() + (g.empty() || g[0].id != "steam:bigpicture" ? 0 : 1), g.end(),
+                     [](auto& a, auto& b) { return _stricmp(a.name.c_str(), b.name.c_str()) < 0; });
+    return g;
+}
+static string games_json(const std::vector<Game>& g) {
+    string o = R"({"t":"games","list":[)";
+    for (auto& x : g)
+        o += (o.back() == '[' ? "" : ",") + string(R"({"id":")") + jesc(x.id) + R"(","name":")" + jesc(x.name) + R"(","art":)" +
+             (x.art.empty() ? "false" : "true") + "}";
+    return o + "]}";
+}
+static bool launch_game(const string& id) {
+    for (auto& x : list_games())
+        if (x.id == id) {
+            logf("Mở game \"%s\" theo yêu cầu của TV", x.name.c_str());
+            std::thread([u = x.uri] {
+                CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                ShellExecuteW(nullptr, L"open", u.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                CoUninitialize();
+            }).detach();
+            return true;
+        }
+    return false;
+}
+
 struct Session;
 static std::mutex g_cmu;
 static Session* g_current = nullptr;
@@ -1897,6 +2071,9 @@ struct Session {
     string enc_name, peer = "?";
     int vw = 0, vh = 0;
     bool client_hevc = false;  // client báo giải mã được HEVC
+    std::atomic<int> disp{-1}; // màn hình client muốn xem (TV làm màn hình phụ); -1 = theo cài đặt trên PC
+    RECT mon{};                // màn hình đang phát trên desktop ảo (info_mu)
+    Gamepad pad;               // tay cầm ảo của TV, chỉ luồng đọc dùng
     // Đường hình UDP (app iPhone báo "udp"): khoá và mã phiên mới cho mỗi phiên, gửi cho iPhone trong TLS
     bool udp_want = false;
     uint8_t ukey[32]{};
@@ -1942,8 +2119,12 @@ struct Session {
     void stream_once() {
         Capture cap;
         Encoder enc;
-        int fps = g_fps, mbps = g_mbps, width = g_width;
-        if (!cap.init()) { logf("Không chụp được màn hình (DXGI)"); stop = true; return; }
+        int fps = g_fps, mbps = g_mbps, width = g_width, want = disp >= 0 ? disp.load() : g_disp.load();
+        if (!cap.init(want)) { logf("Không chụp được màn hình (DXGI)"); stop = true; return; }
+        if (want > 0 && !cap.desk.left && !cap.desk.top)
+            logf("Không có màn hình %d nên phát màn hình chính. Muốn TV là màn hình phụ thì cài driver màn hình ảo (xem trang Chất lượng hình)", want + 1);
+        else if (want > 0) SetCursorPos((cap.desk.left + cap.desk.right) / 2, (cap.desk.top + cap.desk.bottom) / 2);  // chuột sang màn hình đó
+
         int dw = std::min(width ? width : cap.w, cap.w) & ~1, dh = (int)((int64_t)cap.h * dw / cap.w) & ~1;
         bool want_hevc = g_hevc && client_hevc;
         if (!enc.init(dw, dh, fps, mbps, 0, want_hevc) && !(want_hevc && enc.init(dw, dh, fps, mbps))) {
@@ -1954,7 +2135,7 @@ struct Session {
         if (want_hevc && !enc.hevc) logf("Máy này không mã hoá được HEVC, dùng H.264");
         {
             std::lock_guard g(info_mu);
-            enc_name = enc.name, vw = dw, vh = dh;
+            enc_name = enc.name, vw = dw, vh = dh, mon = cap.desk;
         }
         logf("Phát tới %s: %dx%d, %d fps, %d Mbps, %s", peer.c_str(), dw, dh, fps, mbps, enc.name.c_str());
         const size_t nvsz = (size_t)dw * dh * 3 / 2;
@@ -1977,7 +2158,7 @@ struct Session {
             bool dirty = true;
             while (!stop && !restart) {
                 int r = cap.grab((UINT)(period.count() / 2000 + 1));
-                if (r < 0) { Sleep(100); if (!cap.init()) Sleep(500); dirty = true; continue; }  // UAC, đổi độ phân giải...
+                if (r < 0) { Sleep(100); if (!cap.init(want)) Sleep(500); dirty = true; continue; }  // UAC, đổi độ phân giải...
                 dirty |= r > 0;
                 bool key = want_key.load();  // xin khung khoá khi màn hình đứng yên: mã hoá lại hình cuối
                 // Nhận sớm tới 1/4 nhịp rồi dời hạn theo lịch: game 64 khung/s mà đòi đủ 16,7 ms mỗi khung thì khung đến
@@ -2139,6 +2320,15 @@ struct Session {
             logf(sent == o.size ? "Đã gửi \"%s\" tới iPhone" : "Gửi \"%s\" tới iPhone bị ngắt giữa chừng", o.name.c_str());
             return;
         }
+        if (method == "GET" && path == "/art") {  // ảnh bìa game cho màn chọn game trên TV
+            string id = url_dec(qparam(query, "id")), img;
+            for (auto& g : list_games()) if (g.id == id && !g.art.empty()) img = read_file(g.art);
+            if (img.empty()) return reply("404 Not Found", R"({"error":"id"})");
+            string h = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: " + std::to_string(img.size()) +
+                       "\r\nConnection: close\r\n\r\n";
+            t.send(h.data(), h.size()) && t.send(img.data(), img.size());
+            return;
+        }
         reply("405 Method Not Allowed", R"({"error":"method"})");
     }
 
@@ -2153,7 +2343,7 @@ struct Session {
         string path = sp1 == string::npos || sp2 == string::npos ? "" : req.substr(sp1 + 1, sp2 - sp1 - 1);
         string query = path.find('?') == string::npos ? "" : path.substr(path.find('?') + 1);
         path = path.substr(0, path.find('?'));
-        if (path == "/upload" || path == "/file") return files(req, low, req.substr(0, sp1), path, query);
+        if (path == "/upload" || path == "/file" || path == "/art") return files(req, low, req.substr(0, sp1), path, query);
         size_t kp = low.find("\r\nsec-websocket-key:");
         if (kp == string::npos || path != "/ws") {
             string body, ct = "text/html; charset=utf-8", status = "200 OK";
@@ -2182,6 +2372,8 @@ struct Session {
         jstr(m, "pair", pair);
         size_t hv = jfind(m, "hevc");
         client_hevc = hv != string::npos && m.compare(hv, 4, "true") == 0;
+        double dv;
+        if (jnum(m, "disp", dv) && dv >= 0 && dv < 16) disp = (int)dv;
         size_t uv = jfind(m, "udp");
         udp_want = g_udp != INVALID_SOCKET && uv != string::npos && m.compare(uv, 4, "true") == 0;
         bool local = is_private(peer);
@@ -2262,6 +2454,18 @@ struct Session {
                     int iv = grp == 3 ? (v != 0) : (int)v;
                     if (quality_ok(grp, iv) && g_hwnd) PostMessageW(g_hwnd, WM_APP_SET, grp, iv);  // áp dụng, lưu, phát lại ở luồng giao diện
                 }
+            } else if (ty == "pad") {  // tay cầm của TV -> tay cầm Xbox ảo
+                vigem::Report r;
+                bool first = !pad.failed && !pad.serial;
+                if (pad_report(m, r) && !pad.send(r) && first) {
+                    logf("TV có tay cầm nhưng PC chưa cài ViGEmBus (driver tay cầm ảo): tải ở github.com/nefarius/ViGEmBus/releases");
+                    ws_send(t, 1, R"({"t":"nopad"})");
+                } else if (first && pad.serial) logf("Đã cắm tay cầm Xbox ảo cho TV");
+            } else if (ty == "games") {
+                ws_send(t, 1, games_json(list_games()));
+            } else if (ty == "launch") {
+                string id;
+                if (jstr(m, "id", id)) launch_game(id);
             } else if (ty == "keymap") {
                 size_t p = jfind(m, "data");
                 string d = p == string::npos ? "" : m.substr(p, m.size() - p - 1);
@@ -2269,7 +2473,12 @@ struct Session {
                     std::ofstream(std::filesystem::path(g_dir + L"\\remote_keymap.json"), std::ios::binary) << d;
             } else {
                 std::vector<INPUT> in;
-                if (translate(m, in)) { if (!in.empty()) SendInput((UINT)in.size(), in.data(), sizeof(INPUT)); }
+                RECT mn;
+                {
+                    std::lock_guard g(info_mu);
+                    mn = mon;
+                }
+                if (translate(m, in, &mn)) { if (!in.empty()) SendInput((UINT)in.size(), in.data(), sizeof(INPUT)); }
                 else logf("Bỏ tin nhắn lạ: %.200s", m.c_str());
             }
         }
@@ -2756,6 +2965,7 @@ static void load_settings() {
     };
     g_width = rd(L"width", 0, 1920), g_fps = rd(L"fps", 1, 60), g_mbps = rd(L"mbps", 2, 20);
     g_hevc = GetPrivateProfileIntW(L"stream", L"hevc", 1, ini.c_str()) != 0;
+    g_disp = std::clamp((int)GetPrivateProfileIntW(L"stream", L"display", 0, ini.c_str()), 0, 2);
     g_autoupdate = GetPrivateProfileIntW(L"app", L"autoupdate", 1, ini.c_str()) != 0;  // 0: chỉ báo, không tự cài
     g_remote = GetPrivateProfileIntW(L"net", L"remote", 0, ini.c_str()) != 0;
     wchar_t b[300];
@@ -2775,6 +2985,7 @@ static void save_settings() {
     WritePrivateProfileStringW(L"stream", L"fps", std::to_wstring(g_fps).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"stream", L"mbps", std::to_wstring(g_mbps).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"stream", L"hevc", g_hevc ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"stream", L"display", std::to_wstring(g_disp).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"net", L"remote", g_remote ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"vnc", L"addr", wide(g_vnc_addr).c_str(), ini.c_str());
     string vp = dpapi(g_vnc_pass, true);
@@ -2846,7 +3057,7 @@ static HICON g_icon;
 static HWND g_dlg, h_dlgerr;  // hộp tạo/đổi tài khoản, tên miền, mã QR
 static void (*g_dlg_save)(HWND);  // nút Lưu / phím Enter của hộp có ô nhập
 static std::vector<HWND> g_dlg_edits;
-static int g_sel[5], g_dot = -1;  // g_dot: màu chấm trạng thái (0 chưa có tài khoản, 1 chờ iPhone, 2 đang phát)
+static int g_sel[6], g_dot = -1;  // g_dot: màu chấm trạng thái (0 chưa có tài khoản, 1 chờ iPhone, 2 đang phát)
 static bool g_streaming;
 static ULONG_PTR g_gdip;
 
@@ -3230,7 +3441,7 @@ static void append_logs() {
 }
 static void sync_sel() {  // mức chọn nhanh đang sáng; giá trị lẻ (chỉnh từ iPhone) thì không sáng nút nào
     g_sel[0] = pick(RES_W, 4, g_width, -1), g_sel[1] = pick(FPS_V, 4, g_fps, -1), g_sel[2] = pick(RATE_V, 5, g_mbps, -1);
-    g_sel[3] = g_hevc, g_sel[4] = g_remote;
+    g_sel[3] = g_hevc, g_sel[4] = g_remote, g_sel[5] = g_disp;
 }
 static void apply_setting(int grp, int v) {  // v: giá trị (độ phân giải, fps, Mbps) hoặc 0/1
     if (grp == 0) g_width = v;
@@ -3238,11 +3449,13 @@ static void apply_setting(int grp, int v) {  // v: giá trị (độ phân giả
     if (grp == 2) g_mbps = v;
     if (grp == 3) g_hevc = v == 1;
     if (grp == 4) g_remote = v == 1;  // luồng nền tự mở/đóng cổng router
+    if (grp == 5) g_disp = v;
     sync_sel();
     save_settings();
     for (auto& s : g_segs) if (s.grp == grp) InvalidateRect(s.h, nullptr, FALSE);
     if (grp == 4) return;
     std::lock_guard g(g_cmu);
+    if (g_current && grp == 5) g_current->disp = -1;  // chọn trên PC thì thắng lựa chọn của TV
     if (g_current) g_current->restart = true;  // phát lại ngay với cài đặt mới, iPhone không phải nối lại
 }
 
@@ -4006,14 +4219,15 @@ static void run_ui() {
 
     g_mkpage = PG_QUALITY;
     page_title(L"Chất lượng hình", L"Đổi là iPhone thấy ngay, không phải kết nối lại.");
-    card({X0, 96, X1, 320}, 4);
+    card({X0, 96, X1, 376}, 5);
     segmented(0, L"Độ phân giải", {L"720p", L"1080p", L"1440p", L"Gốc"}, 96, 300);
     segmented(1, L"Khung hình", {L"30", L"60", L"90", L"120"}, 152, 300);
     segmented(2, L"Bitrate (Mbps)", {L"5", L"10", L"20", L"30", L"50"}, 208, 300);
     segmented(3, L"Mã hoá", {L"H.264", L"HEVC"}, 264, 300);
-    label(L"Hình giật hay trễ thì hạ bitrate hoặc độ phân giải. HEVC nét hơn H.264 ở cùng bitrate. Mức 90 và 120 khung/s "
-          L"hiện chỉ ra khoảng 60 khung/s và kém nét hơn mức 60.",
-          X0 + 4, 334, X1 - X0 - 8, 36, F_CAPTION, R_SLATE, R_CANVAS);
+    segmented(5, L"Màn hình phát", {L"Chính", L"Thứ 2", L"Thứ 3"}, 320, 300);
+    label(L"Hình giật thì hạ bitrate hoặc độ phân giải. TV làm màn hình phụ: cài driver màn hình ảo có chữ ký (Virtual Display "
+          L"Driver) để Windows có thêm màn hình, rồi chọn Thứ 2 ở đây hoặc trên TV.",
+          X0 + 4, 390, X1 - X0 - 8, 36, F_CAPTION, R_SLATE, R_CANVAS);
 
     // Truy cập từ xa: tự mở cổng router (UPnP) để iPhone ở ngoài vào thẳng
     g_mkpage = PG_REMOTE;
@@ -4106,6 +4320,21 @@ static int self_test() {
     in.clear();
     CHECK(translate(R"({"t":"text","s":"a\ud83d\ude00"})", in) && in.size() == 6 && in[2].ki.wScan == 0xD83D && in[4].ki.wScan == 0xDE00);
     in.clear();
+    {  // tay cầm, thư viện game, chuột trên màn hình phụ
+        vigem::Report r;
+        CHECK(pad_report(R"({"t":"pad","b":4097,"lt":300,"rt":7,"lx":-40000,"ly":123,"rx":0,"ry":32767})", r) && r.buttons == 0x1001 &&
+              r.lt == 255 && r.rt == 7 && r.lx == -32768 && r.ly == 123 && r.ry == 32767 && !pad_report(R"({"t":"pad"})", r));
+        auto v = vdf_all("\"libraryfolders\"\n{\n\"0\" {\n\t\t\"path\"\t\t\"C:\\\\Steam\"\n}\n\"1\" { \"path\" \"D:\\\\Lib\" }", "path");
+        CHECK(v.size() == 2 && v[0] == "C:\\Steam" && v[1] == "D:\\Lib");
+        CHECK(games_json({{"steam:1", "A \"B\"", L"x", L"u"}}) == R"({"t":"games","list":[{"id":"steam:1","name":"A \"B\"","art":true}]})");
+        std::vector<INPUT> mi;
+        RECT sec{-1920, 0, 0, 1200};
+        CHECK(translate(R"({"t":"m","x":0,"y":0})", mi, &sec) && (mi[0].mi.dwFlags & MOUSEEVENTF_VIRTUALDESK));
+        RECT prim{0, 0, 1920, 1080};
+        mi.clear();
+        CHECK(translate(R"({"t":"m","x":1,"y":1})", mi, &prim) && mi[0].mi.dx == 65535 && !(mi[0].mi.dwFlags & MOUSEEVENTF_VIRTUALDESK));
+        printf("games: %zu\n", list_games().size());
+    }
     CHECK(translate(R"({"t":"w","dy":-40})", in) && (LONG)in[0].mi.mouseData == -40 && !translate(R"({"t":"zz"})", in));
     // HEVC: nhận diện NAL, gắn lại VPS/SPS/PPS vào khung khoá
     string hh, h1 = string("\0\0\0\1\x40\x01\x0c", 7) + string("\0\0\0\1\x42\x01\x01", 7) + string("\0\0\0\1\x44\x01\xc0", 7) +

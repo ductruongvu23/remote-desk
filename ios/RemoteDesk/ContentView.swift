@@ -26,6 +26,7 @@ struct ContentView: View {
     @State private var scanned: URL?
     @State private var newVersion: String?
     @State private var updateNote: String?  // kết quả lần bấm "Kiểm tra cập nhật"
+    @State private var reachable: [String: String?] = [:]  // PC đã lưu -> địa chỉ đang thông (Tailscale, IP công khai...)
 
     private var pcs: [Machine<SavedHost, NWBrowser.Result>] {
         Machine.merge(store.hosts, discovery.found, name: \.name, address: \.address, foundName: Discovery.name)
@@ -73,6 +74,14 @@ struct ContentView: View {
             rfb.start()
         }
         .task { await checkUpdate(manual: false) }
+        .task {  // trạng thái trực tuyến: mở thử cổng của mọi địa chỉ PC đã lưu, 15 giây một lần
+            while !Task.isCancelled {
+                for h in store.hosts {
+                    Session.firstReachable(h.candidates(onWiFi: true), timeout: 4) { reachable[h.address] = .some($0) }
+                }
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
+        }
     }
 
     private var list: some View {
@@ -83,7 +92,8 @@ struct ContentView: View {
                 ForEach(pcs) { m in
                     Button { tap(m) } label: {
                         DeviceRow(name: m.name, detail: detail(m, m.saved?.address, new: "Trong mạng này, chưa đăng nhập"), icon: "desktopcomputer",
-                                  online: m.found != nil, busy: resolving == m.name)
+                                  online: m.found != nil || probe(m.saved) == true, offline: m.found == nil && probe(m.saved) == false,
+                                  busy: resolving == m.name)
                     }
                     .swipeActions { forget(m.saved) }
                     .contextMenu { forget(m.saved) }
@@ -164,10 +174,21 @@ struct ContentView: View {
     }
 
     /// Dòng phụ: có trong mạng thì báo vậy (kèm chấm xanh), không thì địa chỉ đã lưu (bỏ cổng).
+    /// true thông, false không thông, nil chưa thử
+    private func probe(_ h: SavedHost?) -> Bool? {
+        guard let h, let r = reachable[h.address] else { return nil }
+        return r != nil
+    }
+
     private func detail<T>(_ m: Machine<T, NWBrowser.Result>, _ address: String?, new: String = "Trong mạng này") -> String {
-        if m.found != nil { return m.saved == nil ? new : "Trong mạng này" }
+        if m.found != nil { return m.saved == nil ? new : "Trực tuyến · trong mạng này" }
         guard let a = address else { return "" }
-        return a.lastIndex(of: ":").map { String(a[..<$0]) } ?? a
+        let host = { (a: String) in a.lastIndex(of: ":").map { String(a[..<$0]) } ?? a }
+        switch reachable[a] {
+        case .some(.some(let via)): return "Trực tuyến · " + (SavedHost.kind(via) == .tailscale ? "Tailscale" : host(via))
+        case .some(.none): return "Ngoại tuyến · " + host(a)
+        case .none: return host(a)
+        }
     }
 
     @ViewBuilder private func forget(_ h: SavedHost?) -> some View {
@@ -403,6 +424,7 @@ struct DeviceRow: View {
     let detail: String
     let icon: String
     var online = false
+    var offline = false  // đã thử mà không thông (chưa thử thì không chấm)
     var busy = false
 
     var body: some View {
@@ -415,7 +437,7 @@ struct DeviceRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(name).font(.headline).foregroundStyle(Theme.ink).lineLimit(1)
                 HStack(spacing: 6) {
-                    if online { Circle().fill(.green).frame(width: 7, height: 7) }
+                    if online || offline { Circle().fill(online ? Color.green : Color.gray).frame(width: 7, height: 7) }
                     Text(detail).font(.subheadline).foregroundStyle(Theme.slate).lineLimit(1)
                 }
             }

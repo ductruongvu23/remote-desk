@@ -58,6 +58,12 @@ Các lần sau, mở app là thấy danh sách máy. Chấm xanh nghĩa là PC �
 1. Chép `RemoteDesk-AndroidTV-*.apk` vào USB, cắm vào TV và cài bằng trình quản lý tệp (cho phép cài app ngoài cửa hàng).
 2. Mở Remote Desk trên TV: PC trong cùng mạng tự hiện ra. Lần đầu đăng nhập bằng tài khoản của PC, lần sau vào thẳng.
 3. Cắm chuột, bàn phím (USB hoặc Bluetooth) vào TV để điều khiển PC. Nút Quay lại của remote bấm 2 lần để thoát.
+4. Tay cầm (USB hoặc Bluetooth): app tự nhận, trên PC thành tay cầm Xbox. PC cần driver [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases). Vào PC là mở màn chọn game (game Steam, Epic, Steam Big Picture); Select + Start để mở lại.
+5. TV làm màn hình thứ 2 của PC: cài một driver màn hình ảo có chữ ký (ví dụ Virtual Display Driver) để Windows có thêm màn hình, rồi bật "TV làm màn hình thứ 2" trên TV hoặc chọn "Màn hình phát: Thứ 2" trên PC.
+
+## Điều khiển PC từ máy tính khác
+
+Mở Edge hoặc Chrome, vào `https://<IP PC>:8443`, cho qua cảnh báo chứng chỉ và đăng nhập. Bấm vào hình để chuột và bàn phím điều khiển PC kia (cả Win, Alt+Tab khi toàn màn hình); giữ Esc để thả chuột.
 
 ## Mạng và bảo mật
 

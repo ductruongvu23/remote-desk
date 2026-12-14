@@ -68,6 +68,40 @@ object Proto {
         return null
     }
 
+    /** Nút tay cầm -> bit nút XInput của tay cầm Xbox ảo trên PC (ViGEmBus); 0 nếu không phải nút tay cầm. */
+    fun padButton(code: Int): Int = when (code) {
+        KeyEvent.KEYCODE_BUTTON_A -> 0x1000
+        KeyEvent.KEYCODE_BUTTON_B -> 0x2000
+        KeyEvent.KEYCODE_BUTTON_X -> 0x4000
+        KeyEvent.KEYCODE_BUTTON_Y -> 0x8000
+        KeyEvent.KEYCODE_BUTTON_L1 -> 0x0100
+        KeyEvent.KEYCODE_BUTTON_R1 -> 0x0200
+        KeyEvent.KEYCODE_BUTTON_THUMBL -> 0x0040
+        KeyEvent.KEYCODE_BUTTON_THUMBR -> 0x0080
+        KeyEvent.KEYCODE_BUTTON_START -> 0x0010
+        KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_BACK -> 0x0020  // nút View/Back của tay cầm
+        KeyEvent.KEYCODE_BUTTON_MODE -> 0x0400
+        KeyEvent.KEYCODE_DPAD_UP -> 0x0001
+        KeyEvent.KEYCODE_DPAD_DOWN -> 0x0002
+        KeyEvent.KEYCODE_DPAD_LEFT -> 0x0004
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x0008
+        else -> 0
+    }
+
+    /** Cần analog -1..1 -> -32768..32767 (trục dọc phải đảo trước khi gọi: Android lên là âm, XInput lên là dương). */
+    fun stick(v: Float): Int = (v.coerceIn(-1f, 1f) * 32767).toInt()
+    fun trigger(v: Float): Int = (v.coerceIn(0f, 1f) * 255).toInt()
+    /** Phím mũi tên dạng trục (HAT) -> bit D-pad. */
+    fun hat(x: Float, y: Float): Int =
+        (if (y < -0.5f) 1 else 0) or (if (y > 0.5f) 2 else 0) or (if (x < -0.5f) 4 else 0) or (if (x > 0.5f) 8 else 0)
+
+    /** "192.168.1.6:8443" -> ("192.168.1.6", 8443) */
+    fun hostPort(a: String): Pair<String, Int>? {
+        val i = a.lastIndexOf(':')
+        val p = a.substring(i + 1).toIntOrNull() ?: return null
+        return if (i > 0) a.substring(0, i) to p else null
+    }
+
     /** "192.168.1.6" -> "192.168.1.6:8443" */
     fun normalize(a: String): String = a.trim().let { if (it.isEmpty() || ':' in it) it else "$it:8443" }
 

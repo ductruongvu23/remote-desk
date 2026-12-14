@@ -285,6 +285,54 @@ kbd.addEventListener('beforeinput', e => {
   else if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') tap('ENTER');
   else if (e.data) send({ t: 'text', s: e.data });
 });
+
+// ---------- Máy tính (Edge, Chrome trên PC khác): chuột khoá vào hình như Moonlight, bàn phím gửi theo tên phím của PC ----------
+const NAMES = { Enter: 'ENTER', NumpadEnter: 'ENTER', Escape: 'ESC', Tab: 'TAB', Space: 'SPACE', Backspace: 'BACK', Delete: 'DEL',
+  Insert: 'INS', Home: 'HOME', End: 'END', PageUp: 'PGUP', PageDown: 'PGDN', ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT',
+  ArrowRight: 'RIGHT', ShiftLeft: 'LSHIFT', ShiftRight: 'RSHIFT', ControlLeft: 'LCTRL', ControlRight: 'RCTRL', AltLeft: 'LALT',
+  AltRight: 'RALT', MetaLeft: 'WIN', MetaRight: 'WIN', CapsLock: 'CAPS', Pause: 'PAUSE', PrintScreen: 'PRTSC', ContextMenu: 'MENU',
+  Semicolon: ';', Equal: '=', Comma: ',', Minus: '-', Period: '.', Slash: '/', Backquote: '`', BracketLeft: '[', Backslash: '\\',
+  BracketRight: ']', Quote: "'" };
+const keyName = c => /^Key[A-Z]$/.test(c) ? c[3] : /^(Digit|Numpad)\d$/.test(c) ? c.slice(-1) : /^F\d\d?$/.test(c) ? c : NAMES[c];
+if (matchMedia('(pointer: fine)').matches && !('ontouchstart' in window)) {
+  for (const id of ['#bMode', '#bKbd', '#bEdit', '#bHide']) $(id).hidden = true;
+  keysEl.hidden = true;
+  const bFull = document.createElement('button');
+  bFull.textContent = 'Bấm vào hình để điều khiển · giữ Esc để thả chuột';
+  $('#bar').appendChild(bFull);
+  const locked = () => document.pointerLockElement === touch;
+  const grab = async () => {
+    try { if (!document.fullscreenElement) await document.documentElement.requestFullscreen(); } catch {}
+    try { await navigator.keyboard?.lock(); } catch {}  // toàn màn hình thì Win, Alt+Tab, Esc cũng gửi sang PC kia
+    touch.requestPointerLock();
+  };
+  touch.addEventListener('mousedown', e => {
+    if (!locked()) return grab();
+    send({ t: 'k', keys: ['LMB', 'MMB', 'RMB'][e.button] || 'LMB', d: 1 });
+  });
+  touch.addEventListener('mouseup', e => { if (locked()) send({ t: 'k', keys: ['LMB', 'MMB', 'RMB'][e.button] || 'LMB', d: 0 }); });
+  touch.addEventListener('contextmenu', e => e.preventDefault());
+  touch.addEventListener('mousemove', e => { if (locked() && (e.movementX || e.movementY)) send({ t: 'r', dx: e.movementX, dy: e.movementY }); });
+  touch.addEventListener('wheel', e => {
+    e.preventDefault();
+    if (locked()) send({ t: 'w', dy: Math.round(-e.deltaY * (e.deltaMode ? 40 : 1.2)), dx: Math.round(e.deltaX * (e.deltaMode ? 40 : 1.2)) });
+  }, { passive: false });
+  const held = new Set();
+  const keyEv = d => e => {
+    if (!locked() || $('#help').style.display === 'flex') return;
+    const k = keyName(e.code);
+    if (!k) return;
+    e.preventDefault();
+    if (d) held.add(k); else held.delete(k);
+    send({ t: 'k', keys: k, d: d ? 1 : 0 });
+  };
+  addEventListener('keydown', keyEv(true));
+  addEventListener('keyup', keyEv(false));
+  document.addEventListener('pointerlockchange', () => {
+    bFull.hidden = locked();
+    if (!locked()) { for (const k of held) send({ t: 'k', keys: k, d: 0 }); held.clear(); }  // thả chuột: nhả mọi phím đang giữ
+  });
+}
 for (const b of document.querySelectorAll('#bar button')) b.addEventListener('touchstart', e => e.stopPropagation());
 
 setMode(mode); renderKeys(); connect();
