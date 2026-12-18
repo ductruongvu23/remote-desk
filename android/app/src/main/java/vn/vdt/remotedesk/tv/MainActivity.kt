@@ -189,7 +189,9 @@ class MainActivity : Activity() {
         found.addView(note("Đang tìm PC có mở Remote Desk…"))
         discovery = object : NsdManager.DiscoveryListener {
             override fun onServiceFound(s: NsdServiceInfo) { runOnUiThread { addFound(s) } }
-            override fun onServiceLost(s: NsdServiceInfo) {}
+            override fun onServiceLost(s: NsdServiceInfo) {
+                runOnUiThread { found.findViewWithTag<View>("nsd:" + s.serviceName)?.let(found::removeView) }
+            }
             override fun onDiscoveryStarted(t: String) {}
             override fun onDiscoveryStopped(t: String) {}
             override fun onStartDiscoveryFailed(t: String, e: Int) {}
@@ -210,7 +212,8 @@ class MainActivity : Activity() {
     // ---- danh sách PC ----
 
     private fun addFound(s: NsdServiceInfo) {
-        if (found.getChildAt(0)?.tag != "pc") found.removeAllViews()
+        if (found.findViewWithTag<View>("nsd:" + s.serviceName) != null) return  // mỗi card mạng báo một lần: không lặp
+        if ((found.getChildAt(0)?.tag as? String)?.startsWith("nsd:") != true) found.removeAllViews()
         found.addView(pcCard(s.serviceName, "Trong mạng · chọn để kết nối", green, {
             @Suppress("DEPRECATION")
             nsd.resolveService(s, object : NsdManager.ResolveListener {
@@ -219,7 +222,7 @@ class MainActivity : Activity() {
                     runOnUiThread { toast("Không lấy được địa chỉ PC này. Nhập IP ở ô bên phải.") }
                 }
             })
-        }, null))
+        }, null).apply { tag = "nsd:" + s.serviceName })
     }
 
     private fun showPad() {
@@ -236,10 +239,16 @@ class MainActivity : Activity() {
         val hosts = prefs.getString("hosts", "")!!.split("\n").filter { it.isNotEmpty() }
         if (hosts.isEmpty()) saved.addView(note("Chưa có. Chọn PC tìm thấy trong mạng, hoặc nhập địa chỉ ở bên phải."))
         for ((idx, h) in hosts.withIndex()) {
-            val forget = {
-                prefs.edit().putString("hosts", hosts.filter { it != h }.joinToString("\n")).remove("tok:$h").remove("pin:$h").apply()
-                toast("Đã quên $h")
-                showSaved()
+            val forget = {  // hỏi trước: quên là phải nhập lại mật khẩu bằng remote
+                android.app.AlertDialog.Builder(this).setTitle("Quên $h?")
+                    .setMessage("Lần sau kết nối PC này phải nhập lại tài khoản.")
+                    .setPositiveButton("Quên") { _, _ ->
+                        prefs.edit().putString("hosts", hosts.filter { it != h }.joinToString("\n")).remove("tok:$h").remove("pin:$h").apply()
+                        toast("Đã quên $h")
+                        showSaved()
+                    }
+                    .setNegativeButton("Huỷ", null).show()
+                Unit
             }
             val c = pcCard(h, "Đang kiểm tra…", grey, { open(h) }, forget)
             saved.addView(c)

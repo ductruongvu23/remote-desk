@@ -167,6 +167,7 @@ struct Capture {
     // Không có màn hình đó thì chụp màn hình chính. shortcut: không xoay theo màn hình dọc.
     bool init(int disp = 0) {
         dup.Reset(); staging.Reset(); ctx.Reset(); dev.Reset();
+        bgra.clear(), py1 = py0 = 0;  // đổi độ phân giải: khung cũ sai cỡ, chưa có khung mới thì không đổi màu/vẽ chuột
         ComPtr<IDXGIFactory1> f;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) return false;
         std::vector<std::pair<ComPtr<IDXGIAdapter1>, ComPtr<IDXGIOutput>>> outs;
@@ -589,7 +590,10 @@ static bool jstr(const string& m, const char* key, string& o) {
         if (p >= m.size()) return false;
         c = m[p++];
         if (c == 'u') {
-            auto hex = [&](uint32_t& v) { if (p + 4 > m.size()) return false; v = std::stoul(m.substr(p, 4), nullptr, 16); p += 4; return true; };
+            auto hex = [&](uint32_t& v) {  // tin chưa xác thực: \u sai không được làm sập app (stoul ném lỗi)
+                if (p + 4 > m.size() || !std::all_of(m.begin() + p, m.begin() + p + 4, [](char c) { return isxdigit((unsigned char)c); })) return false;
+                v = std::stoul(m.substr(p, 4), nullptr, 16); p += 4; return true;
+            };
             uint32_t cp, lo;
             if (!hex(cp)) return false;
             if (cp >= 0xD800 && cp < 0xDC00 && m.compare(p, 2, "\\u") == 0 && (p += 2, hex(lo))) cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
@@ -3302,8 +3306,11 @@ static LRESULT ctl_color(WPARAM wp, LPARAM lp) {  // chữ tĩnh, ô nhập: mà
     return 0;
 }
 // Một hàng trên thẻ: tên ở trái, các phân đoạn khít nhau trên một rãnh ở phải.
+static HWND g_segtitle[6];              // nhãn hàng phân đoạn: ghi giá trị lẻ khi không nút nào sáng
+static const wchar_t* g_segname[6];
 static void segmented(int grp, const wchar_t* title, std::initializer_list<const wchar_t*> items, int row_y, int w) {
-    label(title, X0 + 20, row_y + 18, 220, 20, F_BODY, R_INK, R_CARD);
+    g_segname[grp] = title;
+    g_segtitle[grp] = label(title, X0 + 20, row_y + 18, 220, 20, F_BODY, R_INK, R_CARD);
     int i = 0;
     for (auto s : items) {
         HWND h = CreateWindowExW(0, L"BUTTON", s, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, g_hwnd,
@@ -3450,6 +3457,16 @@ static void set_text(HWND h, const std::wstring& s) {  // chỉ vẽ lại khi �
     GetWindowTextW(h, cur, 512);
     if (s != cur) SetWindowTextW(h, s.c_str()), InvalidateRect(h, nullptr, TRUE);
 }
+// Địa chỉ để nhập tay trên TV/trình duyệt (LAN trước). Tính một lần: IP nhà ít khi đổi khi app đang chạy.
+static std::wstring lan_addr() {
+    static std::wstring a = [] {
+        auto ips = reachable_ips();
+        for (auto& ip : ips) if (!is_tailscale(ip)) return wide(ip);
+        return ips.empty() ? std::wstring(L"của PC") : wide(ips[0]);
+    }();
+    return a;
+}
+
 static void refresh_status() {
     static uint64_t pf, pb;
     static Session* ps;
@@ -3473,7 +3490,7 @@ static void refresh_status() {
                 if (en.find(v) != string::npos) cap3 = L"mã hoá " + wide(v);
             int lm = g_current->live_mbps;
             if (lm && lm < g_mbps) cap1 = L"Mbps, tự hạ còn " + std::to_wstring(lm);
-            where = L"iPhone ở " + wide(ip) + (is_tailscale(ip) ? L", qua Tailscale" : is_private(ip) ? L", trong mạng nhà" : L", từ Internet") +
+            where = L"Thiết bị ở " + wide(ip) + (is_tailscale(ip) ? L", qua Tailscale" : is_private(ip) ? L", trong mạng nhà" : L", từ Internet") +
                     (g_current->udp_on() ? L". Hình qua UDP, mã hoá AES-256." : L". Hình qua TCP (TLS).");
             pf = f, pb = b;
         } else ps = nullptr;
@@ -3488,17 +3505,17 @@ static void refresh_status() {
     }
     int dot = live ? 2 : acc ? 1 : 0;
     if (dot != g_dot) g_dot = dot, InvalidateRect(g_hwnd, nullptr, FALSE);
-    set_text(h_status, live ? L"Đang phát tới iPhone" : acc ? L"Sẵn sàng kết nối" : L"Chưa có tài khoản");
+    set_text(h_status, live ? L"Đang phát" : acc ? L"Sẵn sàng kết nối" : L"Chưa có tài khoản");
     set_text(h_detail, live ? where
-                       : acc ? L"Trên iPhone, mở Remote Desk rồi chạm vào PC này. iPhone mới thì ghép bằng mã QR, "
-                               L"không cần nhập IP hay mật khẩu."
-                             : L"Tạo tài khoản ở dưới để iPhone đăng nhập vào PC này, hoặc ghép iPhone bằng mã QR.");
+                       : acc ? L"Trên iPhone, Android TV hoặc trình duyệt, mở Remote Desk rồi chọn PC này. iPhone mới ghép bằng mã QR; "
+                               L"TV và trình duyệt nhập địa chỉ " + lan_addr() + L" cùng tài khoản."
+                             : L"Tạo tài khoản ở dưới để iPhone, TV, trình duyệt đăng nhập vào PC này, hoặc ghép iPhone bằng mã QR.");
     for (int i = 0; i < 4; i++) set_text(h_stat[i], st[i]);
     set_text(h_cap[1], cap1);
     set_text(h_cap[3], cap3);
-    set_text(h_side, live ? L"Đang phát tới iPhone" : L"Chờ iPhone kết nối");
+    set_text(h_side, live ? L"Đang phát" : L"Chờ thiết bị kết nối");
     set_text(h_acct, acc ? wide(account_user()) : L"Chưa có tài khoản");
-    set_text(h_accsub, acc ? L"iPhone đăng nhập bằng tài khoản này, ở nhà hay ở ngoài" : L"Cần để iPhone ở ngoài đăng nhập");
+    set_text(h_accsub, acc ? L"Thiết bị đăng nhập bằng tài khoản này, ở nhà hay ở ngoài" : L"Cần để thiết bị đăng nhập");
     set_text(h_accbtn, acc ? L"Đổi tài khoản" : L"Tạo tài khoản");
     for (auto& c : g_ctls)  // chưa có tài khoản: nút tạo tô xanh, là việc cần làm trước
         if (c.h == h_accbtn && (c.fg == R_BLUE) != !acc) c.fg = acc ? R_INK : R_BLUE, InvalidateRect(h_accbtn, nullptr, FALSE);
@@ -3546,6 +3563,10 @@ static void append_logs() {
 static void sync_sel() {  // mức chọn nhanh đang sáng; giá trị lẻ (chỉnh từ iPhone) thì không sáng nút nào
     g_sel[0] = pick(RES_W, 4, g_width, -1), g_sel[1] = pick(FPS_V, 4, g_fps, -1), g_sel[2] = pick(RATE_V, 5, g_mbps, -1);
     g_sel[3] = g_hevc, g_sel[4] = g_remote, g_sel[5] = g_disp;
+    int cur[3] = {g_width, g_fps, g_mbps};
+    for (int i = 0; i < 3; i++)
+        if (g_segtitle[i]) set_text(g_segtitle[i], g_sel[i] >= 0 ? std::wstring(g_segname[i])
+                                                                 : std::wstring(g_segname[i]) + L": " + std::to_wstring(cur[i]) + (i == 0 ? L"px" : L""));
 }
 static void apply_setting(int grp, int v) {  // v: giá trị (độ phân giải, fps, Mbps) hoặc 0/1
     if (grp == 0) g_width = v;
@@ -3674,7 +3695,7 @@ static void account_dialog() {
 
     label(change ? L"Đổi tài khoản" : L"Tạo tài khoản", 28, 22, 304, 44, F_HEAD, R_INK, R_CANVAS, SS_LEFT, g_dlg);
     label(change ? L"Mọi thiết bị đang đăng nhập sẽ phải đăng nhập lại bằng mật khẩu mới."
-                 : L"iPhone đăng nhập bằng tài khoản này để điều khiển PC, ở nhà hay ở ngoài.",
+                 : L"iPhone, TV, trình duyệt đăng nhập bằng tài khoản này để điều khiển PC, ở nhà hay ở ngoài.",
           28, 70, 304, 38, F_SMALL, R_SLATE, R_CANVAS, SS_LEFT, g_dlg);
     const wchar_t* names[] = {L"Tên đăng nhập", L"Mật khẩu (ít nhất 8 ký tự)", L"Nhập lại mật khẩu"};
     for (int i = 0; i < 3; i++) {
@@ -3714,7 +3735,7 @@ static void ddns_dialog() {
     open_dialog(L"RemoteDeskAccount", dlg_proc, L"Tên miền riêng", DLG_W, DDNS_H);
     g_dlg_save = ddns_save;
     label(L"Tên miền riêng", 28, 22, 304, 44, F_HEAD, R_INK, R_CANVAS, SS_LEFT, g_dlg);
-    label(L"iPhone ở xa vào bằng tên này cùng tài khoản, kể cả khi nhà đổi IP. Tạo miễn phí ở duckdns.org rồi chép token vào "
+    label(L"Thiết bị ở xa vào bằng tên này cùng tài khoản, kể cả khi nhà đổi IP. Tạo miễn phí ở duckdns.org rồi chép token vào "
           L"đây. Modem đã tự cập nhật DDNS thì chỉ cần điền tên.",
           28, 70, 304, 72, F_SMALL, R_SLATE, R_CANVAS, SS_LEFT, g_dlg);
     const wchar_t* names[] = {L"Tên miền, ví dụ nhacuatoi.duckdns.org", L"Token DuckDNS (bỏ trống nếu modem tự cập nhật)"};
@@ -4109,7 +4130,9 @@ static void vnc_dialog() {
                                   ID_ACC_EDIT + i, F_BODY, R_INK, R_CANVAS, g_dlg));
         SendMessageW(g_dlg_edits.back(), EM_LIMITTEXT, i ? 8 : 253, 0);  // VNC chỉ dùng 8 ký tự đầu của mật khẩu
     }
-    SetWindowTextW(g_dlg_edits[0], wide(found.empty() ? g_vnc_addr : found).c_str());  // IP iPhone hay đổi: ưu tiên chỗ vừa thấy
+    // IP iPhone hay đổi nên ưu tiên chỗ vừa thấy, nhưng máy VNC khác (Mac, PC) không được đè địa chỉ iPhone đã lưu
+    bool troll = name.find("TrollVNC") != string::npos;
+    SetWindowTextW(g_dlg_edits[0], wide(!found.empty() && (troll || g_vnc_addr.empty()) ? found : g_vnc_addr).c_str());
     SetWindowTextW(g_dlg_edits[1], wide(g_vnc_pass).c_str());
     h_dlgerr = label(L"", 28, 290, 304, 20, F_SMALL, R_ORANGE, R_CANVAS, SS_LEFT, g_dlg);
     ctl(L"BUTTON", L"Huỷ", WS_TABSTOP | BS_OWNERDRAW, 152, 326, 84, 34, ID_ACC_CANCEL, F_SMALL, R_INK, R_CANVAS, g_dlg);
@@ -4183,7 +4206,7 @@ static void pair_dialog() {
 static std::vector<std::wstring> pick_files() {
     std::vector<wchar_t> buf(1 << 16);
     OPENFILENAMEW o{sizeof o};
-    o.hwndOwner = g_hwnd, o.lpstrFile = buf.data(), o.nMaxFile = (DWORD)buf.size(), o.lpstrTitle = L"Chọn file gửi tới iPhone";
+    o.hwndOwner = g_hwnd, o.lpstrFile = buf.data(), o.nMaxFile = (DWORD)buf.size(), o.lpstrTitle = L"Chọn file gửi tới thiết bị đang kết nối";
     o.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&o)) return {};
     std::wstring dir = buf.data();  // nhiều file: thư mục rồi từng tên, ngăn bằng \0; một file: đường dẫn đầy đủ
@@ -4223,7 +4246,13 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             else if (installed_copy()) std::thread(update_now, latest_update()).detach();
             else ShellExecuteW(h, L"open", RELEASES, nullptr, nullptr, SW_SHOWNORMAL);
         } else if (LOWORD(wp) == ID_FORGET) {
+            if (MessageBoxW(h, L"Mọi iPhone, TV, trình duyệt đã ghép sẽ phải đăng nhập lại bằng mật khẩu, và phiên đang phát bị ngắt.",
+                            L"Đăng xuất mọi thiết bị?", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return 0;
             forget_devices();
+            {
+                std::lock_guard g(g_cmu);
+                if (g_current) g_current->kick(4001, "PC đã đăng xuất mọi thiết bị");
+            }
             logf("Đã đăng xuất mọi thiết bị: lần sau phải nhập mật khẩu");
         } else if (LOWORD(wp) == ID_KICK) {
             std::lock_guard g(g_cmu);
@@ -4258,6 +4287,10 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_DESTROY: {
+        {  // tắt app lúc TV đang khớp độ phân giải: trả lại độ phân giải cũ trước khi ExitProcess
+            std::lock_guard g(g_cmu);
+            if (g_current) g_current->restore_mode();
+        }
         if (g_reg.pServiceInstance) DnsServiceDeRegister(&g_reg, nullptr);
         Igd u;  // app tắt thì đóng cổng router, không để cổng mở khi không có gì nghe
         {
@@ -4322,20 +4355,21 @@ static void run_ui() {
     h_forget = ctl(L"BUTTON", L"Đăng xuất hết", WS_TABSTOP | BS_OWNERDRAW, BTN_X, 334, 136, 32, ID_FORGET, F_SMALL, R_INK, R_CARD);
 
     g_mkpage = PG_QUALITY;
-    page_title(L"Chất lượng hình", L"Đổi là iPhone thấy ngay, không phải kết nối lại.");
+    page_title(L"Chất lượng hình", L"Đổi là thiết bị thấy ngay, không phải kết nối lại.");
     card({X0, 96, X1, 376}, 5);
     segmented(0, L"Độ phân giải", {L"720p", L"1080p", L"1440p", L"Gốc"}, 96, 300);
     segmented(1, L"Khung hình", {L"30", L"60", L"90", L"120"}, 152, 300);
     segmented(2, L"Bitrate (Mbps)", {L"5", L"10", L"20", L"30", L"50"}, 208, 300);
     segmented(3, L"Mã hoá", {L"H.264", L"HEVC"}, 264, 300);
     segmented(5, L"Màn hình phát", {L"Chính", L"Thứ 2", L"Thứ 3"}, 320, 300);
+    sync_sel();  // nhãn hàng có giá trị lẻ (nếu iPhone/TV đã chỉnh)
     label(L"Hình giật thì hạ bitrate hoặc độ phân giải. TV làm màn hình phụ: cài driver màn hình ảo có chữ ký (Virtual Display "
           L"Driver) để Windows có thêm màn hình, rồi chọn Thứ 2 ở đây hoặc trên TV.",
           X0 + 4, 390, X1 - X0 - 8, 36, F_CAPTION, R_SLATE, R_CANVAS);
 
     // Truy cập từ xa: tự mở cổng router (UPnP) để iPhone ở ngoài vào thẳng
     g_mkpage = PG_REMOTE;
-    page_title(L"Truy cập từ xa", L"Cho iPhone ở ngoài (4G, Wi‑Fi nơi khác) vào thẳng PC này bằng tài khoản.");
+    page_title(L"Truy cập từ xa", L"Cho thiết bị ở ngoài (4G, Wi‑Fi nơi khác) vào thẳng PC này bằng tài khoản.");
     card({X0, 96, X1, 208}, 2);
     segmented(4, L"Từ Internet", {L"Tắt", L"Bật"}, 96, 140);
     label(L"Tên miền riêng", X0 + 20, 160, 360, 20, F_BODY, R_INK, R_CARD);
@@ -4406,6 +4440,7 @@ static int self_test() {
     double d;
     CHECK(jstr(R"({"t":"text","s":"a\"t\":\u1ec7\ud83d\ude00\\"})", "s", s) && s == "a\"t\":\xe1\xbb\x87\xf0\x9f\x98\x80\\");
     CHECK(jstr(R"({"s":"\"t\":\"x","t":"k"})", "t", s) && s == "k");
+    CHECK(!jstr(R"({"user":"\uzzzz"})", "user", s) && !jstr(R"({"user":"\u12"})", "user", s));  // tin chưa xác thực không làm sập app
     CHECK(jnum(R"({"t":"m","x":0.25})", "x", d) && d == 0.25 && !jnum(R"({"x":"a"})", "x", d));
     // Điều khiển: chỉ dựng INPUT, không gửi
     std::vector<INPUT> in;

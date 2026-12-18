@@ -193,7 +193,10 @@ struct ContentView: View {
 
     @ViewBuilder private func forget(_ h: SavedHost?) -> some View {
         if let h {
-            Button(role: .destructive) { store.hosts.removeAll { $0.address == h.address } } label: {
+            Button(role: .destructive) {
+                store.hosts.removeAll { $0.address == h.address }
+                Keychain.delete(h.address)  // khoá thiết bị cũ: quên là phải đăng nhập lại
+            } label: {
                 Label("Quên PC này", systemImage: "trash")
             }
         }

@@ -46,6 +46,8 @@ enum SelfTest {
         for part in [[0x46, 0x01, 0x10], vps, hsps, hpps, hidr] as [[UInt8]] { hp += start + part }
         let (hps, havcc) = VideoRenderer.split(hp, from: 1, hevc: true)
         check(hps?.count == 3 && havcc == Data([0, 0, 0, 4] + hidr), "tách HEVC")
+        let pm = Session.padMessage(buttons: [(true, 0x1000), (false, 0x2000), (true, 8)], lt: 1, rt: 0.5, sticks: [1, -1, 0, 2])
+        check(pm["b"] as? Int == 0x1008 && pm["lt"] as? Int == 255 && pm["rt"] as? Int == 128 && pm["ly"] as? Int == -32767 && pm["ry"] as? Int == 32767, "tay cầm -> XInput")
         if let hps, let f = VideoRenderer.makeFormat(hps, hevc: true) {
             let d = CMVideoFormatDescriptionGetDimensions(f)
             check(d.width == 1920 && d.height == 1080, "HEVC: kích thước \(d.width)x\(d.height)")

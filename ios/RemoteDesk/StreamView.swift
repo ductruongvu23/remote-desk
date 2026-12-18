@@ -709,6 +709,7 @@ struct ControlPanel: View {
     var files: () -> Void
     var edit: () -> Void
     @State private var confirmDelete = false
+    @State private var confirmClose = false
 
 
     var body: some View {
@@ -763,7 +764,11 @@ struct ControlPanel: View {
                 let all = StatsStyle.allCases
                 session.stats = all[(all.firstIndex(of: session.stats)! + 1) % all.count]
             }
-            tile("Ngắt", "power", tint: .red, action: close)
+            tile("Alt+Tab", "rectangle.stack") { session.tapKey("ALT+TAB") }  // ô thứ 8: lưới 4 cột đủ hàng
+            tile("Ngắt", "power", tint: .red) { confirmClose = true }  // nằm cạnh ô hay bấm: hỏi trước
+        }
+        .confirmationDialog("Ngắt kết nối với \(session.host.name)?", isPresented: $confirmClose, titleVisibility: .visible) {
+            Button("Ngắt kết nối", role: .destructive, action: close)
         }
     }
 

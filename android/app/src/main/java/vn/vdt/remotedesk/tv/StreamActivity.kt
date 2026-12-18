@@ -79,6 +79,8 @@ class StreamActivity : Activity() {
     private var mouseAcc = FloatArray(3)
     private var q = intArrayOf(-1, -1, -1, -1)  // chất lượng PC báo trong pong: độ phân giải, khung/s, Mbps, HEVC
     private lateinit var settings: LinearLayout
+    private lateinit var menuInfo: TextView
+    private var qHold = 0L  // vừa đổi chất lượng: giữ giá trị mới tới khi PC báo lại (pong mỗi giây)
     private val mouseTick = object : Runnable {
         override fun run() {  // cần trái di chuột (bình phương để chỉnh nhỏ cho chính xác), cần phải cuộn
             if (padMouse && live && !libraryShown) {
@@ -147,11 +149,17 @@ class StreamActivity : Activity() {
             setBackgroundColor(0xE6101012.toInt())
             visibility = View.GONE
             addView(TextView(context).apply {
-                text = "Chọn game"
+                text = "Menu"
                 textSize = 34f
                 setTextColor(0xFFFFFFFF.toInt())
                 setPadding((48 * dp).toInt(), 0, 0, 0)
             })
+            menuInfo = TextView(context).apply {
+                textSize = 16f
+                setTextColor(0xFF30D158.toInt())
+                setPadding((48 * dp).toInt(), (2 * dp).toInt(), 0, 0)
+            }
+            addView(menuInfo)
             addView(TextView(context).apply {
                 text = "A: chọn   B hoặc Quay lại: về màn hình PC   Select + Start hoặc Quay lại: mở lại menu này"
                 textSize = 16f
@@ -177,9 +185,12 @@ class StreamActivity : Activity() {
                 connect()
             }
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
-            override fun surfaceDestroyed(h: SurfaceHolder) {
+            override fun surfaceDestroyed(h: SurfaceHolder) {  // bấm Home: ngắt hẳn, quay lại thì surfaceCreated nối lại
+                live = false
                 ws?.close(1000, null)
+                ws = null
                 decoder?.release()
+                decoder = null
             }
         })
         ui.post(ping)
@@ -225,21 +236,41 @@ class StreamActivity : Activity() {
                 if (prefs.getBoolean("match", false)) auth.put("match", true)
                 s.send(auth.toString())
             }
-            override fun onMessage(s: WebSocket, text: String) { ui.post { handle(JSONObject(text)) } }
-            override fun onMessage(s: WebSocket, bytes: ByteString) { decoder?.feed(bytes.toByteArray()) }
+            // kết nối cũ (đã đóng khi bấm Home hoặc nối lại) không được làm gì nữa
+            override fun onMessage(s: WebSocket, text: String) {
+                val m = runCatching { JSONObject(text) }.getOrNull() ?: return
+                ui.post { if (s === ws) handle(m) }
+            }
+            override fun onMessage(s: WebSocket, bytes: ByteString) { if (s === ws) decoder?.feed(bytes.toByteArray()) }
             override fun onClosing(s: WebSocket, code: Int, reason: String) {
                 s.close(1000, null)
-                ui.post { ended(code) }
+                ui.post { if (s === ws) ended(code) }
             }
             override fun onFailure(s: WebSocket, t: Throwable, r: Response?) {
                 ui.post {
+                    if (s !== ws) return@post
                     val pin = generateSequence(t) { it.cause }.any { it is CertificateException && it.message == "pin" }
-                    if (pin) show("Chứng chỉ của PC đã đổi (thường do cài lại Remote Desk trên PC). Nếu đúng là PC của bạn: " +
-                        "ở màn đầu giữ lâu PC này để quên, rồi kết nối lại.")
-                    else ended(0)
+                    if (pin) certChanged() else ended(0)
                 }
             }
         })
+    }
+
+    /** PC đổi chứng chỉ (thường do cài lại Remote Desk trên PC): hỏi tin chứng chỉ mới hay quay lại. */
+    private fun certChanged() {
+        live = false
+        status.visibility = View.GONE
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Chứng chỉ của PC đã đổi")
+            .setMessage("Thường do cài lại Remote Desk trên PC. Chỉ tin nếu đúng là PC của bạn và bạn vừa cài lại; nếu không, có thể có máy giả mạo PC.")
+            .setPositiveButton("Tin chứng chỉ mới") { _, _ ->
+                prefs.edit().remove("pin:$addr").apply()
+                show("Đang kết nối tới $addr…")
+                connect()
+            }
+            .setNegativeButton("Quay lại") { _, _ -> finish() }
+            .setOnCancelListener { finish() }
+            .show()
     }
 
     /** Chứng chỉ tự ký của PC: tin lần đầu và ghi nhớ SHA-256; lần sau khác thì từ chối (chống giả PC). */
@@ -278,7 +309,10 @@ class StreamActivity : Activity() {
             "pong" -> {
                 m.optLong("c").takeIf { it > 0 }?.let { lastPing = SystemClock.elapsedRealtime() - it }
                 m.optJSONArray("size")?.let { fitVideo(it.optInt(0), it.optInt(1)) }
-                m.optJSONArray("q")?.let { a -> if (a.length() == 4) { q = IntArray(4) { a.optInt(it) }; if (libraryShown) fillSettings() } }
+                m.optJSONArray("q")?.let { a ->
+                    if (a.length() == 4 && SystemClock.elapsedRealtime() > qHold) { q = IntArray(4) { a.optInt(it) }; if (libraryShown) fillSettings() }
+                }
+                if (libraryShown) showInfo()
             }
         }
     }
@@ -302,7 +336,7 @@ class StreamActivity : Activity() {
             4001 -> fatal("PC đã ngắt kết nối.")
             else -> {  // rớt mạng: thử lại sau 2 giây
                 show("Mất kết nối, đang nối lại…")
-                ui.postDelayed({ if (!leaving) { decoder?.release(); connect() } }, 2000)
+                ui.postDelayed({ if (!leaving && decoder != null) { decoder?.release(); connect() } }, 2000)
             }
         }
     }
@@ -378,8 +412,12 @@ class StreamActivity : Activity() {
     override fun onGenericMotionEvent(e: MotionEvent): Boolean {
         if (!e.isFromSource(InputDevice.SOURCE_JOYSTICK) || e.actionMasked != MotionEvent.ACTION_MOVE || libraryShown)
             return super.onGenericMotionEvent(e)  // màn chọn game: Android tự đổi cần thành phím mũi tên để chọn
+        // cần phải: đa số tay cầm báo Z/RZ, một số (kiểu DualShock qua vài driver) báo RX/RY
+        val zr = e.device?.getMotionRange(MotionEvent.AXIS_Z, e.source) != null
+        val rx = if (zr) MotionEvent.AXIS_Z else MotionEvent.AXIS_RX
+        val ry = if (zr) MotionEvent.AXIS_RZ else MotionEvent.AXIS_RY
         sticks = intArrayOf(Proto.stick(axis(e, MotionEvent.AXIS_X)), Proto.stick(-axis(e, MotionEvent.AXIS_Y)),
-            Proto.stick(axis(e, MotionEvent.AXIS_Z)), Proto.stick(-axis(e, MotionEvent.AXIS_RZ)))
+            Proto.stick(axis(e, rx)), Proto.stick(-axis(e, ry)))
         trig = intArrayOf(Proto.trigger(maxOf(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE))),
             Proto.trigger(maxOf(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS))))
         val hat = Proto.hat(e.getAxisValue(MotionEvent.AXIS_HAT_X), e.getAxisValue(MotionEvent.AXIS_HAT_Y))
@@ -405,7 +443,9 @@ class StreamActivity : Activity() {
                 val bit = Proto.padButton(e.keyCode)
                 if (bit == 0) return false
                 // Select + Start: mở màn chọn game (không gửi Start sang PC)
-                if (e.keyCode == KeyEvent.KEYCODE_BUTTON_START && down && padKeys and 0x0020 != 0) {
+                val combo = (e.keyCode == KeyEvent.KEYCODE_BUTTON_START && padKeys and 0x0020 != 0) ||
+                    (bit == 0x0020 && padKeys and 0x0010 != 0)  // bấm nút nào trước cũng được
+                if (down && combo) {
                     padKeys = 0
                     sendPad()
                     showLibrary()
@@ -429,6 +469,7 @@ class StreamActivity : Activity() {
         library.visibility = View.VISIBLE
         if (tiles.childCount == 0) fillLibrary(null)
         fillSettings()
+        showInfo()
         tiles.getChildAt(0)?.requestFocus()
         send(JSONObject().put("t", "games"))
     }
@@ -441,7 +482,15 @@ class StreamActivity : Activity() {
         if (!on) lastPad = "" else sendPad()  // sang chuột: nhả hết nút của tay cầm Xbox
     }
 
-    private fun quality(k: String, v: Int) = send(JSONObject().put("t", "quality").put(k, v))
+    private fun quality(k: String, v: Int) {
+        send(JSONObject().put("t", "quality").put(k, v))
+        val i = listOf("w", "fps", "mbps", "hevc").indexOf(k)
+        if (i >= 0) { q[i] = v; qHold = SystemClock.elapsedRealtime() + 2500 }  // hiện ngay, không chờ PC báo lại
+    }
+
+    private fun showInfo() {
+        menuInfo.text = "$addr  ·  ping $lastPing ms" + (if (vsize.first > 0) "  ·  ${vsize.first}×${vsize.second}" else "")
+    }
 
     /** Hàng cài đặt trên menu: bấm để đổi sang mức kế tiếp, PC áp dụng ngay (không cần nối lại). */
     private fun fillSettings() {
@@ -469,12 +518,22 @@ class StreamActivity : Activity() {
                 quality("disp", if (disp2) 0 else 1)
             },
         )
-        for ((label, act) in items) settings.addView(android.widget.Button(this).apply {
+        val dp = resources.displayMetrics.density
+        for ((label, act) in items) settings.addView(TextView(this).apply {
             text = label
-            isAllCaps = false
-            textSize = 18f
-            setOnClickListener { act(); ui.postDelayed({ if (libraryShown) fillSettings() }, 400); fillSettings() }
-        })
+            textSize = 17f
+            setTextColor(0xFFFFFFFF.toInt())
+            setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), (10 * dp).toInt())
+            val pill = { c: Int, edge: Boolean -> GradientDrawable().apply { cornerRadius = 30 * dp; setColor(c); if (edge) setStroke((3 * dp).toInt(), -1) } }
+            background = android.graphics.drawable.StateListDrawable().apply {  // giống màn đầu: viền trắng khi được chọn
+                addState(intArrayOf(android.R.attr.state_focused), pill(0xFF3A3A42.toInt(), true))
+                addState(intArrayOf(), pill(0xFF2C2C30.toInt(), false))
+            }
+            isFocusable = true
+            isClickable = true
+            setOnFocusChangeListener { v, f -> v.animate().scaleX(if (f) 1.06f else 1f).scaleY(if (f) 1.06f else 1f).setDuration(120).start() }
+            setOnClickListener { act(); fillSettings() }
+        }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = (10 * dp).toInt() })
         if (focusedIdx >= 0) settings.getChildAt(focusedIdx)?.requestFocus()
     }
 
@@ -488,7 +547,7 @@ class StreamActivity : Activity() {
     private fun fillLibrary(list: org.json.JSONArray?) {
         val focused = tiles.indexOfChild(tiles.findFocus()?.let { f -> generateSequence(f) { it.parent as? View }.firstOrNull { it.parent == tiles } })
         tiles.removeAllViews()
-        tiles.addView(tile("Màn hình PC", null) { hideLibrary() })
+        tiles.addView(tile("Màn hình PC", null, 0xFF0A84FF.toInt()) { hideLibrary() })
         for (i in 0 until (list?.length() ?: 0)) {
             val g = list!!.getJSONObject(i)
             val id = g.getString("id")
@@ -500,17 +559,17 @@ class StreamActivity : Activity() {
                 hideLibrary()
             })
         }
-        tiles.addView(tile("Ngắt kết nối", null) { finish() })
+        tiles.addView(tile("Ngắt kết nối", null, 0xFF7A2E2E.toInt()) { finish() })
         if (libraryShown) tiles.getChildAt(maxOf(0, focused))?.requestFocus()
     }
 
     /** Ô game: ảnh bìa dọc (Steam) hoặc tên trên nền màu, phóng to và viền trắng khi được chọn. */
-    private fun tile(name: String, artId: String?, onClick: () -> Unit): View {
+    private fun tile(name: String, artId: String?, color: Int = 0xFF2C2C30.toInt(), onClick: () -> Unit): View {
         val dp = resources.displayMetrics.density
         val w = (170 * dp).toInt()
         val img = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
         val box = FrameLayout(this).apply {
-            background = GradientDrawable().apply { cornerRadius = 10 * dp; setColor(0xFF2C2C30.toInt()) }
+            background = GradientDrawable().apply { cornerRadius = 10 * dp; setColor(color) }
             clipToOutline = true
             addView(TextView(context).apply {
                 text = name
@@ -528,6 +587,7 @@ class StreamActivity : Activity() {
             ellipsize = android.text.TextUtils.TruncateAt.END
             setTextColor(0xFFA1A1A6.toInt())
             setPadding(0, (8 * dp).toInt(), 0, 0)
+            visibility = if (artId == null) View.INVISIBLE else View.VISIBLE  // không có bìa: tên đã ở giữa ô, khỏi lặp
         }
         artId?.let { loadArt(it, img) }
         return LinearLayout(this).apply {

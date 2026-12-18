@@ -54,7 +54,7 @@
   <button id="bKbd">⌨︎</button>
   <button id="bEdit">Keymap</button>
   <button id="bAdd" hidden>＋</button>
-  <button id="bHide">▴</button>
+  <button id="bHide">Ẩn phím</button>
 </div>
 <div id="hud"></div>
 <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
@@ -153,6 +153,7 @@ function connect() {
     ? 'Safari này không có WebCodecs (cần iOS 16.4 trở lên).'
     : 'Trang phải mở bằng <b>https://</b>.');
   if (!store.get('token') && !cred) return showLogin();
+  help('Đang kết nối tới PC…');
   ws = new WebSocket(`wss://${location.host}/ws`);
   ws.binaryType = 'arraybuffer';
   let opened = false;
@@ -171,10 +172,11 @@ function connect() {
   };
   ws.onclose = e => {
     if (dec && dec.state !== 'closed') dec.close(); dec = null;
-    if (!opened) help(`Không kết nối được tới PC.<br>Lần đầu cần cài chứng chỉ của PC:<br>
+    const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (!opened) help('Không kết nối được tới PC. Kiểm tra Remote Desk trên PC đang mở và cùng mạng.<br>' + (ios ? `Lần đầu cần cài chứng chỉ của PC:<br>
       1. <a href="/remote.cer">Tải chứng chỉ</a> rồi vào Cài đặt › Đã tải về hồ sơ › Cài đặt.<br>
-      2. Cài đặt › Cài đặt chung › Giới thiệu › Cài đặt tin cậy chứng nhận › bật "RemoteDesk Host".<br>
-      <button onclick="location.reload()">Thử lại</button>`);
+      2. Cài đặt › Cài đặt chung › Giới thiệu › Cài đặt tin cậy chứng nhận › bật "RemoteDesk Host".<br>` : '') +
+      '<button onclick="location.reload()">Thử lại</button>');
     else if (e.code === 4000 || e.code === 4001) help((e.code === 4000 ? 'Một thiết bị khác đã kết nối.' : 'PC đã ngắt kết nối.') +
       '<br><button onclick="location.reload()">Kết nối lại</button>');
     else if (store.get('token')) setTimeout(connect, 1000);
@@ -204,6 +206,7 @@ touch.addEventListener('touchstart', e => {
 touch.addEventListener('touchmove', e => {
   e.preventDefault();
   if (mode === 'direct') return send({ t: 'm', ...videoPoint(e.touches[0]) });
+  if (!tp) return;
   const c = center(e.touches);
   if (e.touches.length !== tp.n) { tp.last = c; tp.n = e.touches.length; return; }
   const dx = c.x - tp.last.x, dy = c.y - tp.last.y; tp.last = c; tp.moved += Math.abs(dx) + Math.abs(dy);
@@ -213,12 +216,31 @@ touch.addEventListener('touchmove', e => {
 touch.addEventListener('touchend', e => {
   e.preventDefault();
   if (mode === 'direct') { if (!e.touches.length) send({ t: 'k', keys: 'LMB', d: 0 }); return; }
-  if (e.touches.length) return;
+  if (e.touches.length || !tp) return;
   if (tp.moved < 10 && performance.now() - tp.t0 < 300) {
     const b = tp.max >= 2 ? 'RMB' : 'LMB'; send({ t: 'k', keys: b, d: 1 }); send({ t: 'k', keys: b, d: 0 });
   }
   tp = null;
 }, { passive: false });
+
+touch.addEventListener('touchcancel', () => { if (mode === 'direct') send({ t: 'k', keys: 'LMB', d: 0 }); tp = null; });  // hệ thống huỷ chạm: không kẹt chuột trái
+
+// ---------- Tay cầm (Xbox/PS cắm vào máy đang mở trang): gửi sang PC thành tay cầm Xbox ảo, như app TV ----------
+const PAD_BITS = [0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0, 0, 0x20, 0x10, 0x40, 0x80, 1, 2, 4, 8, 0x400];  // bố cục "standard"
+let lastPad = '';
+function padLoop() {
+  const p = [...navigator.getGamepads()].find(g => g && g.mapping === 'standard');
+  if (!p) { lastPad = ''; return; }
+  let b = 0;
+  p.buttons.forEach((x, i) => { if (x.pressed && PAD_BITS[i]) b |= PAD_BITS[i]; });
+  const ax = i => Math.round(Math.max(-1, Math.min(1, Math.abs(p.axes[i]) < 0.1 ? 0 : p.axes[i])) * 32767);
+  const m = { t: 'pad', b, lt: Math.round(p.buttons[6].value * 255), rt: Math.round(p.buttons[7].value * 255),
+              lx: ax(0), ly: -ax(1), rx: ax(2), ry: -ax(3) };
+  const j = JSON.stringify(m);
+  if (j !== lastPad) { lastPad = j; send(m); }
+  requestAnimationFrame(padLoop);
+}
+addEventListener('gamepadconnected', () => { if (!lastPad) { lastPad = ' '; requestAnimationFrame(padLoop); } });
 
 // ---------- Keymap: nút ảo, giữ = giữ phím; chế độ sửa: kéo để dời, chạm để đổi ----------
 let editing = false;
@@ -275,7 +297,7 @@ $('#bEdit').onclick = () => {
   if (!editing) saveKeymap();
 };
 $('#bAdd').onclick = () => editKey(keymap.length);
-$('#bHide').onclick = () => { keysEl.hidden = !keysEl.hidden; $('#bHide').textContent = keysEl.hidden ? '▾' : '▴'; };
+$('#bHide').onclick = () => { keysEl.hidden = !keysEl.hidden; $('#bHide').textContent = keysEl.hidden ? "Hiện phím" : "Ẩn phím"; };
 const kbd = $('#kbd');
 $('#bKbd').onclick = () => kbd.focus();
 kbd.addEventListener('beforeinput', e => {
@@ -294,7 +316,7 @@ const NAMES = { Enter: 'ENTER', NumpadEnter: 'ENTER', Escape: 'ESC', Tab: 'TAB',
   Semicolon: ';', Equal: '=', Comma: ',', Minus: '-', Period: '.', Slash: '/', Backquote: '`', BracketLeft: '[', Backslash: '\\',
   BracketRight: ']', Quote: "'" };
 const keyName = c => /^Key[A-Z]$/.test(c) ? c[3] : /^(Digit|Numpad)\d$/.test(c) ? c.slice(-1) : /^F\d\d?$/.test(c) ? c : NAMES[c];
-if (matchMedia('(pointer: fine)').matches && !('ontouchstart' in window)) {
+if (matchMedia('(hover: hover) and (pointer: fine)').matches) {  // có chuột (kể cả laptop màn cảm ứng)
   for (const id of ['#bMode', '#bKbd', '#bEdit', '#bHide']) $(id).hidden = true;
   keysEl.hidden = true;
   const bFull = document.createElement('button');

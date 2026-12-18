@@ -18,12 +18,13 @@ class PadReceiver : BroadcastReceiver() {
         if (!prefs.getBoolean("autoOpen", true) || StreamActivity.active || MainActivity.visible) return
         @Suppress("DEPRECATION")
         val usb: UsbDevice? = if (i.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) i.getParcelableExtra(UsbManager.EXTRA_DEVICE) else null
+        val before = pads().map { it.id }.toSet()  // tay cầm đã có sẵn: nối loa/tai nghe Bluetooth không được mở app
         val done = goAsync()
         Thread {  // tay cầm hiện thành thiết bị nhập sau khi nối vài trăm ms
             try {
                 for (k in 0 until 12) {
                     Thread.sleep(400)
-                    if (pads().any { usb == null || (it.vendorId == usb.vendorId && it.productId == usb.productId) }) {
+                    if (pads().any { it.id !in before && (usb == null || (it.vendorId == usb.vendorId && it.productId == usb.productId)) }) {
                         c.startActivity(Intent(c, MainActivity::class.java).putExtra("pad", true)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
                         break

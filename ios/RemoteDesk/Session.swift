@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import GameController
 import Network
 import QuartzCore
 import Security
@@ -352,6 +353,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
 
     func disconnect() {
         closedByUser = true
+        stopPad()
         timer?.invalidate()
         timer = nil
         task?.cancel(with: .normalClosure, reason: nil)
@@ -370,6 +372,50 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
     func trustNewCert() {
         lock.locked { trustNext = true }
         connect()
+    }
+
+    // ---- Tay cầm (Xbox/PS/Backbone nối với iPhone): gửi sang PC thành tay cầm Xbox ảo (ViGEmBus), như app TV ----
+    private var padObserver: NSObjectProtocol?
+    private var lastPad = ""
+
+    private func startPad() {
+        let hook: (GCController) -> Void = { [weak self] c in
+            c.extendedGamepad?.valueChangedHandler = { g, _ in self?.sendPad(g) }
+        }
+        GCController.controllers().forEach(hook)
+        if padObserver == nil {
+            padObserver = NotificationCenter.default.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { n in
+                (n.object as? GCController).map(hook)
+            }
+        }
+    }
+
+    private func stopPad() {
+        GCController.controllers().forEach { $0.extendedGamepad?.valueChangedHandler = nil }
+        if let o = padObserver { NotificationCenter.default.removeObserver(o) }
+        padObserver = nil
+        lastPad = ""
+    }
+
+    /// Bit nút XInput như Proto.padButton của app TV; trục dọc của GameController lên là dương, giống XInput.
+    static func padMessage(buttons: [(Bool, Int)], lt: Float, rt: Float, sticks: [Float]) -> [String: Any] {
+        let b = buttons.reduce(0) { $1.0 ? $0 | $1.1 : $0 }
+        let ax = { (v: Float) in Int((max(-1, min(1, v)) * 32767).rounded()) }
+        let tr = { (v: Float) in Int((max(0, min(1, v)) * 255).rounded()) }
+        return ["t": "pad", "b": b, "lt": tr(lt), "rt": tr(rt), "lx": ax(sticks[0]), "ly": ax(sticks[1]), "rx": ax(sticks[2]), "ry": ax(sticks[3])]
+    }
+
+    private func sendPad(_ g: GCExtendedGamepad) {
+        let pressed = { (x: GCControllerButtonInput?) in x?.isPressed == true }
+        let m = Self.padMessage(buttons: [
+            (pressed(g.buttonA), 0x1000), (pressed(g.buttonB), 0x2000), (pressed(g.buttonX), 0x4000), (pressed(g.buttonY), 0x8000),
+            (pressed(g.leftShoulder), 0x100), (pressed(g.rightShoulder), 0x200), (pressed(g.buttonMenu), 0x10),
+            (pressed(g.buttonOptions), 0x20), (pressed(g.leftThumbstickButton), 0x40), (pressed(g.rightThumbstickButton), 0x80),
+            (pressed(g.buttonHome), 0x400), (pressed(g.dpad.up), 1), (pressed(g.dpad.down), 2), (pressed(g.dpad.left), 4), (pressed(g.dpad.right), 8),
+        ], lt: g.leftTrigger.value, rt: g.rightTrigger.value,
+           sticks: [g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, g.rightThumbstick.xAxis.value, g.rightThumbstick.yAxis.value])
+        let key = ["b", "lt", "rt", "lx", "ly", "rx", "ry"].map { "\(m[$0]!)" }.joined(separator: ",")
+        if key != lastPad { lastPad = key; send(m) }
     }
 
     func send(_ m: [String: Any]) {
@@ -479,6 +525,7 @@ final class Session: NSObject, ObservableObject, Identifiable, URLSessionWebSock
                 password = nil  // đã có khoá thiết bị: không giữ mật khẩu, mã QR nữa
                 pairCode = nil
                 startUDP(m["udp"] as? [String: Any])
+                startPad()
                 onHostUpdate?(host)
             case "badlogin":
                 state = .badLogin
