@@ -30,6 +30,7 @@
 #include <commctrl.h>
 #include <winioctl.h>
 #include <setupapi.h>
+#include <iphlpapi.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <gdiplus.h>
@@ -721,9 +722,30 @@ static bool is_tailscale(const string& ip) {
     return sscanf(ip.c_str(), "%d.%d", &a, &b) == 2 && a == 100 && b >= 64 && b < 128;
 }
 // Địa chỉ iPhone có thể dùng: LAN trước (nhanh nhất ở nhà), Tailscale sau (khi ở ngoài).
+// Card mạng ảo không ra ngoài (WSL, Hyper-V, Docker, VMware, VirtualBox): IP của nó thiết bị khác không tới được,
+// chỉ làm mã QR dày khó quét và làm app thử thêm địa chỉ chết. Nhận biết: tên card ảo và không có gateway.
+static bool virtual_name(const std::wstring& d) {  // tách riêng để self-test
+    for (auto k : {L"vEthernet", L"Hyper-V", L"WSL", L"Docker", L"VMware", L"VirtualBox"}) if (d.find(k) != std::wstring::npos) return true;
+    return false;
+}
+static bool virtual_ip(const string& ip) {
+    ULONG n = 32 << 10;
+    std::vector<uint8_t> buf(n);
+    auto* a = (IP_ADAPTER_ADDRESSES*)buf.data();
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_DNS_SERVER, nullptr, a, &n) != NO_ERROR) return false;
+    for (; a; a = a->Next)
+        for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+            char b[32];
+            inet_ntop(AF_INET, &((sockaddr_in*)u->Address.lpSockaddr)->sin_addr, b, sizeof b);
+            if (ip != b) continue;
+            if (a->FirstGatewayAddress) return false;
+            return virtual_name(std::wstring(a->FriendlyName) + L" " + a->Description);
+        }
+    return false;
+}
 static std::vector<string> reachable_ips() {
     std::vector<string> v;
-    for (auto& ip : local_ips()) if (ip != "127.0.0.1") v.push_back(ip);
+    for (auto& ip : local_ips()) if (ip != "127.0.0.1" && (is_tailscale(ip) || !virtual_ip(ip))) v.push_back(ip);
     std::stable_partition(v.begin(), v.end(), [](const string& ip) { return !is_tailscale(ip); });
     return v;
 }
@@ -2143,6 +2165,14 @@ struct Session;
 static std::mutex g_cmu;
 static Session* g_current = nullptr;
 
+// Lần chuyển file gần nhất, hiện ngay trên trang Chuyển file (trước chỉ có trong Nhật ký)
+static std::mutex g_lastfmu;
+static std::wstring g_lastfile;
+static void last_file(const std::wstring& s) {
+    std::lock_guard g(g_lastfmu);
+    g_lastfile = s;
+}
+
 struct Session {
     Tls t;
     std::atomic<bool> stop{false}, want_key{true}, restart{false};
@@ -2402,6 +2432,7 @@ struct Session {
                 return reply("400 Bad Request", R"({"error":"incomplete"})");
             }
             logf("Đã nhận \"%s\" (%s) từ iPhone, lưu trong Tải về\\Remote Desk", name.c_str(), human(len).c_str());
+            last_file(L"Vừa nhận " + wide(name) + L" (" + wide(human(len)) + L")");
             return reply("200 OK", R"({"ok":true,"name":")" + jesc(name) + "\"}");
         }
         if (method == "GET" && path == "/file") {
@@ -2667,6 +2698,7 @@ static void offer_files(std::vector<std::wstring> paths) {
         }
         ws_send(g_current->t, 1, R"({"t":"file","id":")" + id + R"(","name":")" + jesc(o.name) + R"(","size":)" + std::to_string(o.size) + "}");
         logf("Đang gửi \"%s\" (%s) tới iPhone", o.name.c_str(), human(o.size).c_str());
+        last_file(L"Đã mời iPhone tải " + wide(o.name) + L" (" + wide(human(o.size)) + L")");
     }
 }
 
@@ -3500,8 +3532,11 @@ static void refresh_status() {
         set_off(h_pair, live);
         set_off(h_kick, !live);
         for (int i = 0; i < 4; i++) set_off(h_stat[i], !live), set_off(h_cap[i], !live);
-        set_off(h_sendhint, live);
         EnableWindow(h_send, live);
+    }
+    {
+        std::lock_guard g(g_lastfmu);
+        set_text(h_sendhint, !live ? L"Chỉ gửi được khi iPhone đang kết nối." : !g_lastfile.empty() ? g_lastfile : L"Thả file vào đây hoặc bấm Chọn file.");
     }
     int dot = live ? 2 : acc ? 1 : 0;
     if (dot != g_dot) g_dot = dot, InvalidateRect(g_hwnd, nullptr, FALSE);
@@ -4603,6 +4638,7 @@ static int self_test() {
         CHECK(pick_mode(ms, 144, 3840, 2160) == 4);  // TV 4K, PC không có 4K: lớn nhất cùng tỉ lệ
         CHECK(pick_mode(ms, 60, 1280, 1024) == -1);
     }
+    CHECK(virtual_name(L"vEthernet (WSL) Hyper-V Virtual Ethernet Adapter") && !virtual_name(L"Ethernet Intel(R) Ethernet Controller"));
     CHECK(is_tailscale("100.100.1.2") && !is_tailscale("100.20.1.1") && !is_tailscale("192.168.0.103"));
     // Màu: trắng -> Y 235, đen -> Y 16, xám -> U/V 128
     std::vector<uint8_t> px = {255, 255, 255, 0, 0, 0, 0, 0, 128, 128, 128, 0, 128, 128, 128, 0}, nv(6);

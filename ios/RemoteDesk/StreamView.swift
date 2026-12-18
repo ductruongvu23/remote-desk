@@ -990,6 +990,20 @@ struct KeyEditor: View {
                     TextField(kind == .key ? "Phím, ví dụ CTRL+C" : "Lên,Trái,Xuống,Phải — ví dụ W,A,S,D", text: $keys)
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
+                    // màn ngang bàn phím che gần hết: chạm chip thay cho gõ tên phím
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(kind == .key ? ["LMB", "RMB", "SPACE", "ENTER", "ESC", "TAB", "E", "R", "F", "Q", "CTRL+", "SHIFT+", "ALT+"]
+                                                 : ["W,A,S,D", "UP,LEFT,DOWN,RIGHT"], id: \.self) { c in
+                                Button(c) {  // phím bổ trợ ghép vào trước, phím thường thay cả ô
+                                    if c.hasSuffix("+") { keys = c + keys.replacingOccurrences(of: c, with: "") }
+                                    else { keys = keys.hasSuffix("+") ? keys + c : c }
+                                }
+                                .font(.text(12).monospaced())
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
                 } footer: {
                     VStack(alignment: .leading, spacing: 6) {
                         if draft?.isValid == false && !(keys.isEmpty && kind == .key) {

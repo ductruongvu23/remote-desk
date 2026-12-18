@@ -625,7 +625,7 @@ class StreamActivity : Activity() {
         }
         if (padKey(e)) return true
         if (e.keyCode == KeyEvent.KEYCODE_BACK) {  // nút Quay lại của remote: mở menu (cài đặt, game, ngắt kết nối)
-            if (e.action == KeyEvent.ACTION_UP) showLibrary()
+            if (e.action == KeyEvent.ACTION_UP) { if (live) showLibrary() else finish() }  // chưa vào được PC (đang nối, lỗi): Quay lại là thoát
             return true
         }
         val name = Proto.keyName(e.keyCode) ?: return super.dispatchKeyEvent(e)
