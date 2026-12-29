@@ -1,12 +1,15 @@
 ﻿; Bộ cài Remote Desk cho PC (NSIS 3, gói mingw-w64-ucrt-x86_64-nsis của MSYS2).
 ;   VERSION=1.2.0 bash build_host.sh && makensis -DVERSION=1.2.0 installer.nsi   ->  RemoteDesk-Setup-1.2.0.exe
-; App tự cập nhật bằng cách chạy bộ cài mới: RemoteDesk-Setup.exe /S /R /D=<thư mục đang cài> (/R: cài xong mở lại app).
+; App tự cập nhật bằng cách chạy bộ cài mới: RemoteDesk-Setup.exe /S /R /D=<thư mục đang cài> (/R: cài xong mở lại app;
+; /R=min: mở lại ở dạng thu nhỏ, để tự cập nhật không nhảy ra trước game hay phim đang xem).
 ; Cài cho người dùng hiện tại, không cần quyền quản trị, vào %LOCALAPPDATA%\Programs\Remote Desk:
 ; app ghi tài khoản, khoá thiết bị và cài đặt cạnh file exe nên không cài vào Program Files (chỉ đọc).
 ; File phải lưu UTF-8 có BOM: không có BOM thì makensis đọc theo bảng mã ANSI, chữ tiếng Việt vỡ.
 Unicode true
 !include MUI2.nsh
 !include FileFunc.nsh
+!include LogicLib.nsh
+!include Sections.nsh
 
 !ifndef VERSION
   !define VERSION "dev"
@@ -82,7 +85,7 @@ Function .onInstSuccess
   ClearErrors
   ${GetOptions} $0 "/R" $1
   IfErrors +2
-  Exec '"$INSTDIR\remote_host.exe"'
+  Exec '"$INSTDIR\remote_host.exe" --show$1'
 FunctionEnd
 
 Section "Lối tắt trên màn hình nền" SecDesktop
@@ -93,6 +96,20 @@ SectionEnd
 Section /o "Tự mở khi đăng nhập Windows" SecAutostart
   WriteRegStr HKCU "${RUNKEY}" "RemoteDesk" '"$INSTDIR\remote_host.exe"'
 SectionEnd
+
+; Cài đè, nhất là tự cập nhật (không ai tick lại được): giữ lối tắt và mục tự mở như đang có, không quay về mặc định
+Function .onInit
+  ReadRegStr $0 HKCU "${UNINST}" "InstallLocation"
+  ${If} $0 != ""
+    ${IfNot} ${FileExists} "$DESKTOP\${APP}.lnk"
+      !insertmacro UnselectSection ${SecDesktop}
+    ${EndIf}
+    ReadRegStr $0 HKCU "${RUNKEY}" "RemoteDesk"
+    ${If} $0 != ""
+      !insertmacro SelectSection ${SecAutostart}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 Section "Uninstall"
   Call un.CloseApp
@@ -111,6 +128,7 @@ Section "Uninstall"
     Delete "$INSTDIR\remote_settings.ini"
     Delete "$INSTDIR\remote_keymap.json"
     Delete "$INSTDIR\remote_pin.txt"
+    RMDir /r "$INSTDIR\hinh_nen"  ; hình nền của các PC đã điều khiển
   keep:
   RMDir "$INSTDIR"  ; chỉ xoá khi thư mục đã trống
 SectionEnd

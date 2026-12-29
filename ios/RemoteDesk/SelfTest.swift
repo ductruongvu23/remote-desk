@@ -46,6 +46,9 @@ enum SelfTest {
         for part in [[0x46, 0x01, 0x10], vps, hsps, hpps, hidr] as [[UInt8]] { hp += start + part }
         let (hps, havcc) = VideoRenderer.split(hp, from: 1, hevc: true)
         check(hps?.count == 3 && havcc == Data([0, 0, 0, 4] + hidr), "tách HEVC")
+        let pcm = Speaker.buffer(Data([4, 0x00, 0x40, 0x00, 0xC0, 0xFF, 0x7F, 0x00, 0x80]))  // 2 mẫu: (0,5; −0,5), (1; −1)
+        let left = pcm.map { [$0.floatChannelData![0][0], $0.floatChannelData![0][1]] }, right = pcm.map { [$0.floatChannelData![1][0], $0.floatChannelData![1][1]] }
+        check(pcm?.frameLength == 2 && left == [0.5, Float(32_767) / 32_768] && right == [-0.5, -1] && Speaker.buffer(Data([4])) == nil, "tiếng PC -> loa")
         let pm = Session.padMessage(buttons: [(true, 0x1000), (false, 0x2000), (true, 8)], lt: 1, rt: 0.5, sticks: [1, -1, 0, 2])
         check(pm["b"] as? Int == 0x1008 && pm["lt"] as? Int == 255 && pm["rt"] as? Int == 128 && pm["ly"] as? Int == -32767 && pm["ry"] as? Int == 32767, "tay cầm -> XInput")
         if let hps, let f = VideoRenderer.makeFormat(hps, hevc: true) {
@@ -243,6 +246,13 @@ enum SelfTest {
         check(ms.map(\.name) == ["PC-A", "PC-B", "PC-C"] && ms[0].found == nil && ms[1].found == "PC-B" && ms[2].saved == nil
               && ms[2].id == "mdns:PC-C" && ms[0].id == "1.2.3.4:8443", "gộp PC đã lưu với PC trong mạng")
 
+        // Hình nền theo PC: màu theo tên cùng số với app PC và TV; mỗi địa chỉ một file, quên PC thì xoá file
+        check(Walls.hue("PC-THU") == 223 && Walls.hue("PC văn phòng") == 138 && Walls.hue("MAY-CHOI-GAME") == 248 && Walls.hue("") == 0, "màu theo tên")
+        let wf = Walls.file("1.2.3.4:8443")
+        Walls.save(Data([1, 2, 3]), "1.2.3.4:8443")
+        check((try? Data(contentsOf: wf)) == Data([1, 2, 3]) && wf != Walls.file("1.2.3.5:8443"), "giữ hình nền")
+        try? FileManager.default.removeItem(at: wf)
+
         // Đường hình UDP: AES-256-GCM và Reed-Solomon cùng vector với bản PC, gói bị sửa / sai hướng, chống phát lại,
         // dựng khung khi rớt gói, mất cả khung thì xin khung khoá và bỏ khung sau cho tới khung khoá
         let k32 = SymmetricKey(data: Data((0..<32).map { UInt8($0) }))
@@ -312,6 +322,7 @@ enum SelfTest {
         feed([shards(2, p1)[1]], 0.01)  // khung 2 chỉ còn mảnh dư (K = 1): vẫn đủ
         feed(shards(4, p1), 0.2)        // khung 3 mất hẳn; khung 4 chờ
         feed(shards(5, p1), 0.35)       // quá 80 ms: khung 3 coi như mất, xin khung khoá, bỏ khung 4, 5
+        feed(shards(4_000_000_000, p1), 0.4)  // số khung vô lý: bỏ qua
         feed(shards(6, key6), 0.4)
         check(got == [key1, p1, key6] && asked == 1 && fa.lost == 1 && fa.fixed == 2, "UDP: dựng khung, mất khung thì chờ khung khoá")
         print("self-test: xong đường hình UDP")
@@ -326,12 +337,39 @@ enum SelfTest {
     }
 }
 
+extension Walls {
+    /// Ảnh chụp trên CI (--demo-walls): hai PC mẫu của build.sh có hình nền, giữ trong file như khi PC gửi.
+    static func demo() {
+        let skies: [(UInt32, UInt32, UInt32)] = [(0x1B1440, 0xC2578F, 0x2B1B52), (0x5B86C4, 0xFFE0B5, 0x2C3D6B)]
+        for (a, c) in zip(["192.168.0.102:8443", "203.0.113.7:8443"], skies) {
+            let size = CGSize(width: 1280, height: 720)
+            let img = UIGraphicsImageRenderer(size: size).image { r in
+                let sky = [UIColor(hex: c.0).cgColor, UIColor(hex: c.1).cgColor] as CFArray
+                r.cgContext.drawLinearGradient(CGGradient(colorsSpace: nil, colors: sky, locations: nil)!, start: .zero, end: CGPoint(x: 0, y: 720), options: [])
+                for i in 0..<3 {
+                    let p = UIBezierPath()
+                    p.move(to: CGPoint(x: 0, y: 720))
+                    for x in stride(from: 0.0, through: 1280, by: 16) {
+                        let turn: Double = x / 1280 * Double(5 + 2 * i) + Double(2 * i)
+                        let y: Double = 390 + 55 * sin(turn)
+                        p.addLine(to: CGPoint(x: x, y: y + Double(105 * i)))
+                    }
+                    p.addLine(to: CGPoint(x: 1280, y: 720))
+                    UIColor(hex: c.2, alpha: 0.5 + 0.25 * CGFloat(i)).setFill()
+                    p.fill()
+                }
+            }
+            save(img.jpegData(compressionQuality: 0.9)!, a)
+        }
+    }
+}
+
 /// Ảnh chụp giao diện trên CI (build.sh --test): màn điều khiển xoay ngang, bảng mở sẵn, không cần PC.
 struct DemoStream: View {
     @StateObject private var session = Session(host: SavedHost(name: "MAY-CHOI-GAME", address: "192.168.0.102:8443"))
 
     var body: some View {
-        StreamView(session: session, demo: true) {}
+        StreamView(session: session, pic: UIImage(contentsOfFile: Walls.file("192.168.0.102:8443").path), demo: true) {}
             .onAppear {
                 if #available(iOS 16, *) {
                     (UIApplication.shared.connectedScenes.first as? UIWindowScene)?

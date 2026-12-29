@@ -114,7 +114,7 @@ jobs:
           cat > notes.md <<EOF
           ## Remote Desk $TAG
 
-          Điều khiển PC Windows từ iPhone: hình HEVC/H.264 mã hoá bằng card đồ hoạ, độ trễ thấp, keymap cho game.
+          Điều khiển PC Windows từ iPhone, TV, trình duyệt hoặc một PC khác: hình HEVC/H.264 mã hoá bằng card đồ hoạ, có tiếng, độ trễ thấp, keymap cho game.
 
           **Tải về**
           - \`RemoteDesk-Windows-$TAG-Setup.exe\`: bộ cài cho PC (khuyên dùng). Không cần quyền quản trị, có lối tắt, gỡ trong Cài đặt > Ứng dụng.
@@ -124,10 +124,11 @@ jobs:
 
           **Dùng lần đầu**
           1. Trên PC: chạy bộ cài (hoặc giải nén zip) rồi mở Remote Desk, tạo tài khoản, cho phép qua Windows Firewall.
-          2. Trên PC (trang Tổng quan) bấm "Ghép iPhone bằng mã QR", trên iPhone bấm "Quét mã QR trên PC" (hoặc nút + góc trên, hoặc app Camera). Không cần IP hay mật khẩu; lần sau chỉ cần chạm vào PC trong danh sách, ở nhà hay ở ngoài.
-          3. Muốn dùng ở ngoài: trang "Truy cập từ xa" của PC, bật "Từ Internet" (cần mở cổng TCP 8443 trên router/modem). Đặt "Tên miền riêng" (DDNS, ví dụ DuckDNS miễn phí) để IP nhà đổi vẫn vào được; ở xa chưa ghép thì trên iPhone bấm + > Thêm PC bằng địa chỉ, nhập tên miền + tài khoản.
-          4. Keymap có sẵn cho Minecraft, CS2, Valorant, PUBG, Genshin, Star Rail, ZZZ, Wuthering Waves, Roblox, GTA V, MOBA.
-          5. iPhone đã jailbreak có TrollVNC: xem và điều khiển từ PC (trang "iPhone (TrollVNC)") hoặc từ iPhone khác (+ > Thêm iPhone).
+          2. Trên PC (trang Máy tính) bấm "Ghép iPhone bằng mã QR", trên iPhone bấm "Quét mã QR" (hoặc quét bằng app Camera). Không cần IP hay mật khẩu; lần sau chỉ cần chạm vào PC đó, ở nhà hay ở ngoài.
+          3. Muốn dùng ở ngoài: trang "Thiết bị" của PC, bật "Từ Internet" (cần mở cổng TCP và UDP 8443 trên router/modem). Đặt "Tên miền riêng" (DDNS, ví dụ DuckDNS miễn phí) để IP nhà đổi vẫn vào được; ở xa chưa ghép thì trên iPhone bấm + > Thêm PC bằng địa chỉ, nhập tên miền + tài khoản.
+          4. PC điều khiển PC: cài app trên cả hai máy, bấm vào PC kia ở mục "Máy khác" của trang "Máy tính" (hoặc mở https://IP-của-PC:8443 bằng Edge/Chrome, không cần cài).
+          5. Keymap có sẵn cho Minecraft, CS2, Valorant, PUBG, Genshin, Star Rail, ZZZ, Wuthering Waves, Roblox, GTA V, MOBA.
+          6. iPhone đã jailbreak có TrollVNC: xem và điều khiển từ PC (trang "Khác") hoặc từ iPhone khác (+ > Thêm iPhone).
           EOF
           # tag có dấu "-" (v1.2.0-beta.1) là bản thử: pre-release, không thành "latest" nên app tự cập nhật bỏ qua
           PRE=$([[ "$TAG" == *-* ]] && echo --prerelease || true)

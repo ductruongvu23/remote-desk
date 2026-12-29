@@ -65,6 +65,13 @@ class ProtoTest {
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", Proto.sha256("abc".toByteArray()))
     }
 
+    @Test fun hue() {  // cùng số trong self-test của app PC và iPhone
+        assertEquals(223, Proto.hue("PC-THU"))
+        assertEquals(138, Proto.hue("PC văn phòng"))
+        assertEquals(248, Proto.hue("MAY-CHOI-GAME"))
+        assertEquals(0, Proto.hue(""))
+    }
+
     @Test fun versions() {
         assertEquals(10600, Proto.versionCode("v1.6.0"))
         assertEquals(10501, Proto.versionCode("1.5.1"))

@@ -63,9 +63,6 @@ final class UDPVideo {
         }
     }
 
-    /// PC quay về gửi hình qua TCP: bỏ các khung UDP dở dang, lần sau giải lại từ khung khoá.
-    func reset() { queue.async { self.assembler.reset() } }
-
     private func tick() {
         ticks += 1
         let flowing = CACurrentMediaTime() - lastVideo < 1
@@ -107,9 +104,7 @@ final class UDPVideo {
                 sendFeedback(.feedback)
             }
         case .video:
-            let now = CACurrentMediaTime()
-            if now - lastVideo > 1 { assembler.reset() }  // PC vừa gửi qua TCP một lúc: giải lại từ khung khoá
-            lastVideo = now
+            lastVideo = CACurrentMediaTime()
             assembler.add(body, now: lastVideo, deliver: { onFrame?($0) }, needKey: { onNeedKey?() })
         default:
             break
@@ -176,12 +171,6 @@ final class FrameAssembler {
     private(set) var received = 0, fixed = 0, lost = 0
     private(set) var last: UInt32 = 0
 
-    func reset() {
-        frames.removeAll()
-        next = nil
-        waitKey = true
-    }
-
     /// Chờ khung khoá quá 0,5 giây thì xin lại.
     func waitingKey(now: Double) -> Bool {
         guard waitKey, next != nil, now - askedAt > 0.5 else { return false }
@@ -198,7 +187,7 @@ final class FrameAssembler {
         let per = UDPVideo.kmax * UDPVideo.shard
         guard nb > 0, bi < nb, k > 0, k <= UDPVideo.kmax, i < k + m, len > bi * per, len <= nb * per else { return }
         if next == nil { next = f }
-        guard let n = next, f >= n else { return }  // khung đã giao hoặc đã bỏ
+        guard let n = next, f >= n, f - n < 10_000 else { return }  // khung đã giao hoặc đã bỏ; số khung vô lý thì flush lặp mãi
         var p = frames[f] ?? Pending(len: len, count: nb)
         var blk = p.blocks[bi] ?? Block(k: k, m: m)
         guard p.len == len, p.count == nb, p.whole == nil, blk.data == nil, blk.k == k, blk.m == m else { return }

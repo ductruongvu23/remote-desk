@@ -2,7 +2,7 @@ name: iOS build
 
 on:
   push:  # nhánh nào cũng chạy khi đổi app iOS
-    paths: ['ios/**', '.github/workflows/ios.yml']
+    paths: ['ios/**', 'tests/ios_test.py', '.github/workflows/ios.yml']
   workflow_dispatch:
 
 jobs:
@@ -15,8 +15,15 @@ jobs:
           X=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
           sudo xcode-select -s "$X"
           xcodebuild -version
-      - name: Self-test trên iOS Simulator, chụp ảnh giao diện
-        run: bash ios/build.sh --test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Self-test trên iOS Simulator, chụp ảnh giao diện, nối app vào PC giả
+        run: |
+          pip install -q aiohttp cryptography av numpy pillow & PIP=$!
+          bash ios/build.sh --test
+          wait $PIP
+          python tests/ios_test.py ios/build/shots
       - uses: actions/upload-artifact@v4
         if: always()
         with:

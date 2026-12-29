@@ -24,8 +24,9 @@ xcb() {
 }
 
 if [ "${1:-}" = "--test" ]; then
+  # ký tạm (ad hoc): app không ký thì Keychain của Simulator từ chối, khoá thiết bị không lưu được
   xcb -quiet -project RemoteDesk.xcodeproj -target RemoteDesk -configuration Debug -sdk iphonesimulator \
-    SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO build
+    SYMROOT="$PWD/build" CODE_SIGN_IDENTITY=- AD_HOC_CODE_SIGNING_ALLOWED=YES build
   UDID=$(xcrun simctl list devices available -j | python3 -c 'import json, sys
 d = json.load(sys.stdin)["devices"]
 print(next(x["udid"] for r in d if "iOS" in r for x in d[r] if "iPhone" in x["name"]))')
@@ -49,14 +50,15 @@ PY
     fi
     exit 1
   fi
-  # Ảnh chụp giao diện để soát (sáng, tối): danh sách trống; có máy (PC đã lưu nạp qua tham số, PC và iPhone giả
-  # quảng bá Bonjour trên máy Mac này); màn điều khiển xoay ngang mở sẵn bảng. Tải về ở artifact RemoteDesk-ios-screenshots.
+  # Ảnh chụp giao diện để soát (sáng, tối): chưa có máy; có máy (PC đã lưu nạp qua tham số, một cái đang bật ở chính máy
+  # Mac này, một cái tắt; PC và iPhone giả quảng bá Bonjour); màn điều khiển xoay ngang mở sẵn bảng, lúc mất kết nối.
+  # Tải về ở artifact RemoteDesk-ios-screenshots.
   mkdir -p build/shots
   shot() {  # tên ảnh, rồi tham số cho app
     local name=$1
     shift
     xcrun simctl launch "$UDID" vn.vdt.remotedesk ${1+"$@"} > /dev/null
-    sleep 6
+    sleep "${WAIT:-6}"
     xcrun simctl io "$UDID" screenshot "build/shots/$name.png" > /dev/null 2>&1 || true
     xcrun simctl terminate "$UDID" vn.vdt.remotedesk 2>/dev/null || true
   }
@@ -64,20 +66,23 @@ PY
     xcrun simctl ui "$UDID" appearance $mode
     shot "empty-$mode"
   done
-  hosts=$(printf '%s' '[{"name":"MAY-CHOI-GAME","address":"192.168.0.102:8443"},{"name":"PC văn phòng","address":"nha.duckdns.org:8443"}]' | xxd -p | tr -d '\n')
+  hosts=$(printf '%s' '[{"name":"MAY-CHOI-GAME","address":"192.168.0.102:8443"},{"name":"PC văn phòng","address":"203.0.113.7:8443"},{"name":"LAPTOP","address":"127.0.0.1:8443"}]' | xxd -p | tr -d '\n')
   dns-sd -R "MAY-CHOI-GAME" _remotedesk._tcp local 8443 > /dev/null 2>&1 &
   b1=$!
   dns-sd -R "TrollVNC-1a2b3c4d" _rfb._tcp local 5901 > /dev/null 2>&1 &
   b2=$!
+  nc -lk 127.0.0.1 8443 > /dev/null 2>&1 &
+  b3=$!
   sleep 2
   for mode in light dark; do
     xcrun simctl ui "$UDID" appearance $mode
-    shot "home-$mode" -hosts "<$hosts>"
+    WAIT=8 shot "home-$mode" -hosts "<$hosts>" --demo-walls
+    shot "lost-$mode" --demo-stream --demo-lost
     shot "stream-$mode" --demo-stream
     shot "rails-$mode" --demo-stream --demo-rails
     shot "keyedit-$mode" --demo-stream --demo-edit
   done
-  kill $b1 $b2 2>/dev/null || true
+  kill $b1 $b2 $b3 2>/dev/null || true
   exit
 fi
 

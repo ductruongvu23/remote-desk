@@ -31,6 +31,7 @@ final class StreamUIView: UIView, UIKeyInput {
         self.session = session
         super.init(frame: .zero)
         backgroundColor = .black
+        overrideUserInterfaceStyle = .dark  // nút nằm trên hình của PC: luôn tông tối như các nút nổi khác
         isMultipleTouchEnabled = true
         layer.addSublayer(session.renderer.layer)
     }
@@ -78,7 +79,11 @@ final class StreamUIView: UIView, UIKeyInput {
         didSet { if inset != oldValue && stickOrigin.isEmpty { for i in caps.indices { caps[i].center = home(i) } } }
     }
     private var keyWidth: CGFloat { max(1, bounds.width - 2 * inset) }
-    private func home(_ i: Int) -> CGPoint { CGPoint(x: inset + CGFloat(keys[i].x) * keyWidth, y: CGFloat(keys[i].y) * bounds.height) }
+    /// Chỗ của nút; màn hẹp (cầm dọc) thì lùi vào cho khỏi cụt ở mép.
+    private func home(_ i: Int) -> CGPoint {
+        let half = min(caps[i].bounds.width + 8, keyWidth) / 2
+        return CGPoint(x: inset + min(max(CGFloat(keys[i].x) * keyWidth, half), keyWidth - half), y: CGFloat(keys[i].y) * bounds.height)
+    }
 
     /// Nút thường xét trước (kể cả nằm trong vùng cần), rồi tới vùng cần. Cần nổi nhận ngón trong bán kính gấp 2,2 lần đế.
     private func control(at p: CGPoint) -> Int? {
@@ -474,6 +479,7 @@ struct StreamCanvas: UIViewRepresentable {
 
 struct StreamView: View {
     @ObservedObject var session: Session
+    var pic: UIImage?  // hình nền của PC, hiện lúc chưa có hình
     var demo = false  // ảnh chụp giao diện trên CI: không có PC, giả đang phát, mở sẵn bảng
     var close: () -> Void
     @State private var user = ""
@@ -509,7 +515,9 @@ struct StreamView: View {
                 SideRails(session: session, width: bar, panel: { show(true) }, keyboard: { session.view?.toggleKeyboard() })
             }
             VStack(spacing: 8) {
-                if session.editing { editBar } else if !panel && bar == 0 { handle }  // bảng đang mở: nút mở bảng không ló ra cạnh bảng
+                if session.editing {
+                    if session.editIndex == nil { editBar }  // đang sửa một nút: tấm sửa nằm đè lên chỗ này
+                } else if !panel && bar == 0 { handle }  // bảng đang mở: nút mở bảng không ló ra cạnh bảng
                 if let tr = session.transfer {
                     TransferBadge(transfer: tr) { session.transfer = nil }
                 }
@@ -546,7 +554,7 @@ struct StreamView: View {
                 }
                 .transition(.opacity)
             }
-            statusCard.frame(maxHeight: .infinity)
+            stage
         }
         .background(GeometryReader { g in
             Color.clear.onAppear { screen = g.size }.onChange(of: g.size) { screen = $0 }
@@ -560,14 +568,19 @@ struct StreamView: View {
             Button("Tin chứng chỉ mới") { session.trustNewCert() }
             Button("Đóng", role: .cancel, action: close)
         } message: {
-            Text("Thường do PC đổi địa chỉ IP. Chỉ tin nếu bạn chắc đây đúng là PC của mình.")
+            Text("Thường do PC chuyển sang mạng khác hoặc mới cài lại Windows. Chỉ tin nếu đúng là PC của bạn; nếu không, có thể có máy giả mạo để lấy mật khẩu.")
         }
         .onAppear {
             user = session.host.user ?? ""
             UIApplication.shared.isIdleTimerDisabled = true
             if demo {
-                session.state = .streaming
+                session.state = CommandLine.arguments.contains("--demo-lost") ? .failed("Không kết nối được tới PC.") : .streaming
                 session.link = LinkStats(fps: 60, ping: 12, mbps: 18.4, size: "1920×1080", enc: "NVIDIA HEVC", network: "Wi‑Fi")
+                DispatchQueue.main.async {  // hình mẫu thay cho hình của PC
+                    session.renderer.layer.backgroundColor = nil
+                    session.view?.layer.contents = pic?.cgImage
+                    session.view?.layer.contentsGravity = .resizeAspect
+                }
                 let a = CommandLine.arguments  // --demo-rails: dải đen hai bên; --demo-edit: đang sửa một nút
                 panel = !a.contains("--demo-rails") && !a.contains("--demo-edit")
                 if a.contains("--demo-edit") && !session.keymap.isEmpty {
@@ -617,30 +630,40 @@ struct StreamView: View {
         .overlayTrack(17)
     }
 
-    @ViewBuilder private var statusCard: some View {
-        switch session.state {
-        case .connecting:
-            HStack(spacing: 12) {
-                ProgressView()
-                Text("Đang kết nối…").font(.text(17)).tracking(-0.37)
-            }
-            .foregroundStyle(Theme.ink)
-            .padding(.horizontal, 28)
-            .padding(.vertical, 20)
-            .glassCard()
-        case .failed(let msg), .ended(let msg):
-            VStack(spacing: 20) {
-                Text(msg).font(.text(17)).tracking(-0.37).foregroundStyle(Theme.ink).multilineTextAlignment(.center)
-                HStack(spacing: 12) {
-                    Button("Thử lại") { session.retry() }.primaryStyle()
-                    Button("Đóng", action: close).secondaryStyle()
+    /// Lúc chưa có hình: hình nền của PC phủ kín màn, tên và trạng thái đè lên, như màn đầu của app TV.
+    @ViewBuilder private var stage: some View {
+        if session.state != .streaming || session.dark != nil {
+            ZStack(alignment: .leading) {
+                Wallpaper(pic: pic, name: session.host.name).ignoresSafeArea()
+                LinearGradient(colors: [.black.opacity(0.8), .black.opacity(0.35)], startPoint: .leading, endPoint: .trailing).ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(session.host.name).font(.largeTitle.weight(.bold)).lineLimit(2).minimumScaleFactor(0.6)
+                    switch session.state {
+                    case .failed(let msg), .ended(let msg):
+                        Text(msg).fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 12) {
+                            Button("Thử lại") { session.retry() }.primaryStyle()
+                            Button("Đóng", action: close).secondaryStyle()
+                        }
+                        .padding(.top, 8)
+                    case .connecting:
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Đang kết nối…")
+                        }
+                        Button("Huỷ", action: close).secondaryStyle().padding(.top, 8)
+                    case .streaming:  // đã vào máy, PC chưa cho chụp màn hình
+                        Text(session.dark ?? "").fixedSize(horizontal: false, vertical: true)
+                        Button("Đóng", action: close).secondaryStyle().padding(.top, 8)
+                    default:  // đang hỏi tài khoản hoặc chứng chỉ ở hộp phía trên
+                        EmptyView()
+                    }
                 }
+                .frame(maxWidth: 480, alignment: .leading)
+                .padding(.horizontal, 28)
             }
-            .padding(28)
-            .frame(maxWidth: 380)
-            .glassCard()
-        default:
-            EmptyView()
+            .foregroundStyle(.white)
+            .environment(\.colorScheme, .dark)
         }
     }
 }
@@ -677,13 +700,15 @@ struct TransferBadge: View {
 struct LinkBadge: View {
     let link: LinkStats
     var compact = false
+    @Environment(\.horizontalSizeClass) private var wide
+    @Environment(\.verticalSizeClass) private var tall
 
     var body: some View {
         HStack(spacing: 10) {
             Circle().fill([Color.green, .yellow, .red][link.quality]).frame(width: 8, height: 8)
             Text("\(link.fps) khung/s")
             Text("ping \(link.ping) ms")
-            if !compact {
+            if !compact && !(wide == .compact && tall == .regular) {  // cầm dọc không đủ chỗ cho cả dải
                 Text(String(format: "%.1f Mbps", link.mbps))
                 if !link.size.isEmpty { Text(link.size) }
                 Text(link.network)
@@ -741,7 +766,7 @@ struct ControlPanel: View {
                 Text(session.host.name).font(.display(17)).foregroundStyle(Theme.ink).lineLimit(1)
                 HStack(spacing: 6) {
                     Circle().fill([Color.green, .yellow, .red][session.link.quality]).frame(width: 7, height: 7)
-                    Text("\(session.link.fps) khung/s · \(session.link.ping) ms · \(session.link.network)").lineLimit(1)
+                    Text("\(session.link.fps) khung/s, \(session.link.ping) ms, \(session.link.network)").lineLimit(1)
                 }
                 .font(.text(11).monospacedDigit()).foregroundStyle(Theme.slate)
             }
@@ -758,13 +783,23 @@ struct ControlPanel: View {
             tile("Bàn phím", "keyboard", action: keyboard)
             tile("Gửi ảnh", "photo.on.rectangle", action: photos)
             tile("Gửi tệp", "folder", action: files)
+            tile("Xoay màn", "rotate.right") { hide(); rotateScreen() }
+            tile(session.sound ? "Tắt tiếng" : "Bật tiếng", session.sound ? "speaker.wave.2" : "speaker.slash") { session.sound.toggle() }
             tile(session.keysHidden ? "Hiện phím" : "Ẩn phím", session.keysHidden ? "eye" : "eye.slash") { session.keysHidden.toggle() }
             tile("Sửa keymap", "square.grid.3x3", action: edit)
             tile("Thông số: \(session.stats.title)", "speedometer") {
                 let all = StatsStyle.allCases
                 session.stats = all[(all.firstIndex(of: session.stats)! + 1) % all.count]
             }
-            tile("Alt+Tab", "rectangle.stack") { session.tapKey("ALT+TAB") }  // ô thứ 8: lưới 4 cột đủ hàng
+            tile("Alt+Tab", "rectangle.stack") { session.tapKey("ALT+TAB") }
+            tile("Phím Win", "square.grid.2x2") { session.tapKey("WIN") }
+            if session.display[1] > 1 {  // 12 ô: lưới 4 cột đủ hàng
+                tile("Màn hình \(session.display[0] + 1)/\(session.display[1])", "display.2") {
+                    session.send(["t": "quality", "disp": (session.display[0] + 1) % session.display[1]])
+                }
+            } else {
+                tile("Hiện desktop", "menubar.dock.rectangle") { session.tapKey("WIN+D") }
+            }
             tile("Ngắt", "power", tint: .red) { confirmClose = true }  // nằm cạnh ô hay bấm: hỏi trước
         }
         .confirmationDialog("Ngắt kết nối với \(session.host.name)?", isPresented: $confirmClose, titleVisibility: .visible) {
@@ -772,11 +807,23 @@ struct ControlPanel: View {
         }
     }
 
+    /// Dọc ↔ ngang ngay cả khi iPhone đang khoá xoay.
+    private func rotateScreen() {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let up = scene.interfaceOrientation.isPortrait
+        if #available(iOS 16, *) {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: up ? .landscapeRight : .portrait))
+        } else {
+            UIDevice.current.setValue((up ? UIInterfaceOrientation.landscapeRight : .portrait).rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
+    }
+
     private func tile(_ title: String, _ icon: String, tint: Color = Theme.ink, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 17, weight: .medium))
-                Text(title).font(.text(11, .medium)).lineLimit(1).minimumScaleFactor(0.75)
+                Text(title).font(.text(11, .medium)).lineLimit(1).minimumScaleFactor(0.75).padding(.horizontal, 4)
             }
             .foregroundStyle(tint)
             .frame(maxWidth: .infinity, minHeight: 58)
@@ -876,7 +923,7 @@ struct ControlPanel: View {
         PanelSection("Kết nối") {
             Group {
                 LabeledRow("PC", value: session.current)
-                LabeledRow("Hình", value: "\(session.link.size) · \(session.link.enc)")
+                LabeledRow("Hình", value: "\(session.link.size), \(session.link.enc)")
                 LabeledRow("Băng thông", value: String(format: "%.1f Mbps", session.link.mbps))
                 LabeledRow("Phiên bản app", value: AppUpdate.current)
             }
@@ -1048,6 +1095,7 @@ struct KeyEditor: View {
                     }
                 }
             }
+            .tightTop()
             .navigationTitle("Sửa nút")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1143,6 +1191,8 @@ struct SidePanel<Content: View>: View {
                 content
                     .frame(width: min(400, max(320, g.size.width * 0.46)))
                     .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    // bản tối: tấm nền đen đè lên dải đen cạnh hình, không có viền thì mất mép
+                    .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.18)))
                     .padding(.vertical, 8)
                 if !trailing { Spacer(minLength: 0) }
             }
@@ -1174,13 +1224,13 @@ struct SideRails: View {
                 Circle().fill([Color.green, .yellow, .red][l.quality]).frame(width: 9, height: 9)
                 stat("\(l.fps)", "khung/s")
                 stat("\(l.ping)", "ms")
+                Spacer(minLength: 0)  // giữa dải là chỗ của tai thỏ, Dynamic Island
                 if session.stats == .full {
                     stat(String(format: "%.1f", l.mbps), "Mbps")
                     Image(systemName: Self.icon(l.network)).font(.system(size: 15)).foregroundStyle(.white.opacity(0.8))
                     if l.network.hasSuffix("UDP") { Text("UDP").font(.text(9, .semibold)).foregroundStyle(.white.opacity(0.6)) }
                 }
             }
-            Spacer(minLength: 0)
         }
         .opacity(1 - session.barFade)
         .allowsHitTesting(false)
@@ -1202,10 +1252,10 @@ struct SideRails: View {
         VStack(spacing: 12) {
             button("slider.horizontal.3", "Mở bảng điều khiển", action: panel)
             button("keyboard", "Bàn phím", action: keyboard)
+            Spacer(minLength: 0)  // xoay máy chiều kia thì Dynamic Island ở bên này
             button(session.keysHidden ? "eye" : "eye.slash", session.keysHidden ? "Hiện nút keymap" : "Ẩn nút keymap") {
                 session.keysHidden.toggle()
             }
-            Spacer(minLength: 0)
         }
         .opacity(1 - session.barFade * 0.7)  // vẫn thấy để bấm
     }

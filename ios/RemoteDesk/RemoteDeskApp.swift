@@ -5,6 +5,7 @@ struct RemoteDeskApp: App {
     init() {
         // Chạy trên simulator: xcrun simctl launch --console <máy> vn.vdt.remotedesk --self-test
         if CommandLine.arguments.contains("--self-test") { SelfTest.run() }
+        if CommandLine.arguments.contains("--demo-walls") { Walls.demo() }
     }
 
     var body: some Scene {

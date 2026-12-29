@@ -11,6 +11,7 @@ import android.view.Surface
  * Bộ giải mã mở ở khung khoá đầu tiên; lỗi thì đóng lại và xin khung khoá (needKey).
  */
 class Decoder(private val surface: Surface, private val needKey: () -> Unit) {
+    @Volatile var rotation = 0  // xoay hình theo chiều kim đồng hồ: 0, 90, 180, 270 (TV treo dọc); đổi xong gọi release() để mở lại
     private var codec: MediaCodec? = null
     private var hevc = false
     private var pts = 0L
@@ -56,6 +57,7 @@ class Decoder(private val surface: Surface, private val needKey: () -> Unit) {
         val f = MediaFormat.createVideoFormat(mime, 3840, 2160)  // kích thước tối đa; thật lấy từ SPS
         f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 shl 20)  // khung khoá 4K có thể vài trăm KB
         f.setInteger(MediaFormat.KEY_PRIORITY, 0)  // thời gian thực
+        f.setInteger(MediaFormat.KEY_ROTATION, rotation)
         if (Build.VERSION.SDK_INT >= 30) f.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         val c = MediaCodec.createDecoderByType(mime)
         c.configure(f, surface, null, 0)

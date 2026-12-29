@@ -1,13 +1,14 @@
 import Network
 import SwiftUI
 
-/// Màn hình đầu: danh sách máy. PC đã lưu và PC đang thấy trong mạng gộp thành một dòng (chấm xanh = đang trong mạng),
-/// chạm là vào. Thêm máy bằng nút + ở góc trên; chưa có PC nào thì hướng dẫn ghép bằng mã QR ngay trong danh sách.
+/// Màn hình đầu: mỗi PC là một màn hình mang hình nền của nó, đang tắt thì xám và tối. PC đã lưu và PC đang thấy trong mạng
+/// gộp theo tên. Chạm là vào; nút + để thêm máy; chưa có PC nào thì hướng dẫn ghép bằng mã QR.
 struct ContentView: View {
     @StateObject private var store = HostStore()
     @StateObject private var discovery = Discovery()
     @StateObject private var rfb = Discovery(type: "_rfb._tcp")
     @StateObject private var vncStore = VNCStore()
+    @StateObject private var walls = Walls()
     @State private var vnc: VNCClient?
     @State private var addingVNC = false
     @State private var vncAddress = ""
@@ -23,6 +24,7 @@ struct ContentView: View {
     @State private var resolving: String?
     @State private var error: String?
     @State private var scanning = false
+    @State private var settings = false
     @State private var scanned: URL?
     @State private var newVersion: String?
     @State private var updateNote: String?  // kết quả lần bấm "Kiểm tra cập nhật"
@@ -37,12 +39,15 @@ struct ContentView: View {
 
     var body: some View {
         NavigationView {
-            list
-                .navigationTitle("Remote Desk")
+            machines
+                .navigationTitle("Máy tính")
                 .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button { settings = true } label: { Image(systemName: "gearshape") }.accessibilityLabel("Cài đặt")
+                    }
                     ToolbarItem(placement: .primaryAction) {
                         Menu {
-                            Button { scanning = true } label: { Label("Quét mã QR trên PC", systemImage: "qrcode.viewfinder") }
+                            Button { scanning = true } label: { Label("Quét mã QR", systemImage: "qrcode.viewfinder") }
                             Button { form = .add } label: { Label("Thêm PC bằng địa chỉ", systemImage: "network") }
                             Button { addingVNC = true } label: { Label("Thêm iPhone (TrollVNC)", systemImage: "iphone") }
                         } label: {
@@ -53,7 +58,10 @@ struct ContentView: View {
                 }
         }
         .navigationViewStyle(.stack)
-        .background(Color.clear  // iPhone (TrollVNC) gắn riêng: iOS 15 không mở được hai sheet gắn trên cùng một view
+        .background(Color.clear.sheet(isPresented: $settings) {  // mỗi sheet gắn riêng: iOS 15 không mở được hai sheet gắn trên cùng một view
+            SettingsView(newVersion: newVersion, updateNote: updateNote) { Task { await checkUpdate(manual: true) } }
+        })
+        .background(Color.clear
             .fullScreenCover(item: $vnc) { c in VNCView(client: c) { vnc = nil } }
             .sheet(isPresented: $addingVNC, onDismiss: {
                 if let t = pendingVNC { pendingVNC = nil; openVNC(t, password: vncPass) }
@@ -63,7 +71,12 @@ struct ContentView: View {
             Button("OK", role: .cancel) {}
         } message: { Text(error ?? "") }
         .fullScreenCover(item: $active) { s in
-            StreamView(session: s) { active = nil }
+            StreamView(session: s, pic: walls.pics[s.host.address]) {
+                active = nil
+                walls.again(s.host.address)
+                walls.load(store.hosts)
+                probe()  // lấy hình nền ngay sau lần vào đầu tiên
+            }
         }
         .sheet(isPresented: $scanning, onDismiss: {  // mở phiên sau khi sheet đóng hẳn, không thì fullScreenCover không hiện
             if let u = scanned { scanned = nil; pair(u) }
@@ -72,73 +85,58 @@ struct ContentView: View {
         .onAppear {
             discovery.start()
             rfb.start()
+            walls.load(store.hosts)
+            // tests/ios_test.py: mở app kèm nội dung mã QR, như vừa quét
+            if let i = CommandLine.arguments.firstIndex(of: "--pair"), let u = CommandLine.arguments.dropFirst(i + 1).first.flatMap({ URL(string: $0) }) { pair(u) }
         }
         .task { await checkUpdate(manual: false) }
         .task {  // trạng thái trực tuyến: mở thử cổng của mọi địa chỉ PC đã lưu, 15 giây một lần
             while !Task.isCancelled {
-                for h in store.hosts {
-                    Session.firstReachable(h.candidates(onWiFi: true), timeout: 4) { reachable[h.address] = .some($0) }
-                }
+                probe()
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
             }
         }
     }
 
-    private var list: some View {
-        List {
-            if let newVersion { Section { UpdateRow(version: newVersion) } }
-            Section {
+    private var machines: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                if let newVersion {
+                    UpdateRow(version: newVersion).padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(UIColor.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
                 if pcs.isEmpty { FirstPC(scan: { scanning = true }, add: { form = .add }) }
-                ForEach(pcs) { m in
-                    Button { tap(m) } label: {
-                        DeviceRow(name: m.name, detail: detail(m, m.saved?.address, new: "Trong mạng này, chưa đăng nhập"), icon: "desktopcomputer",
-                                  online: m.found != nil || probe(m.saved) == true, offline: m.found == nil && probe(m.saved) == false,
-                                  busy: resolving == m.name)
-                    }
-                    .swipeActions { forget(m.saved) }
-                    .contextMenu { forget(m.saved) }
-                }
-            } header: {
-                Text("Máy tính").font(.title3.weight(.semibold)).foregroundStyle(Theme.ink).textCase(nil)
-            } footer: {
-                if !pcs.isEmpty { Text("Vuốt sang trái hoặc giữ lâu một máy đã lưu để quên nó.") }
-            }
-            if !phones.isEmpty {
-                Section {
-                    ForEach(phones) { m in
-                        Button { tapVNC(m) } label: {
-                            DeviceRow(name: m.name, detail: detail(m, m.saved?.address), icon: "iphone", online: m.found != nil,
-                                      busy: resolving == m.name)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 20)], alignment: .leading, spacing: 22) {
+                    ForEach(pcs) { m in
+                        let on = m.found != nil || online(m.saved) != false
+                        Button { tap(m) } label: {
+                            MachineTile(name: m.name, state: state(m), busy: resolving == m.name) {
+                                Monitor(on: on) { Wallpaper(pic: m.saved.flatMap { walls.pics[$0.address] }, name: m.name, on: on) }
+                            }
                         }
-                        .swipeActions { forgetVNC(m.saved) }
-                        .contextMenu { forgetVNC(m.saved) }
+                        .buttonStyle(.plain)
+                        .contextMenu { forget(m.saved) }
                     }
-                } header: {
-                    Text("iPhone (TrollVNC)").font(.title3.weight(.semibold)).foregroundStyle(Theme.ink).textCase(nil)
-                } footer: {
-                    Text("iPhone, iPad khác đã jailbreak và bật TrollVNC, cùng mạng Wi‑Fi. Nút Home, bàn phím và nút nguồn ở nút nhỏ giữa mép trên.")
                 }
-            }
-            Section {
-                LabeledRow("Phiên bản", value: AppUpdate.current)
-                if newVersion == nil {
-                    Button { Task { await checkUpdate(manual: true) } } label: {
-                        HStack {
-                            Label("Kiểm tra cập nhật", systemImage: "arrow.triangle.2.circlepath")
-                            Spacer()
-                            if let updateNote { Text(updateNote).foregroundStyle(Theme.slate) }
+                if !phones.isEmpty {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("iPhone khác").font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                        ForEach(phones) { m in
+                            Button { tapVNC(m) } label: { PhoneRow(name: m.name, on: m.found != nil, busy: resolving == m.name) }
+                                .buttonStyle(.plain)
+                                .contextMenu { forgetVNC(m.saved) }
                         }
+                        Text("Máy đã jailbreak và bật TrollVNC, cùng mạng Wi‑Fi. Nút Home, bàn phím và nút nguồn ở nút nhỏ giữa mép trên.")
+                            .font(.footnote).foregroundStyle(Theme.slate)
                     }
                 }
-                NavigationLink { SettingsView() } label: { Label("Cài đặt điều khiển và hiển thị", systemImage: "gearshape") }
-                Link(destination: AppUpdate.page) { Label("Trang phát hành, tải bản cho PC và TV", systemImage: "safari") }
-            } header: {
-                Text("Ứng dụng").font(.title3.weight(.semibold)).foregroundStyle(Theme.ink).textCase(nil)
-            } footer: {
-                Text("File PC gửi xuống nằm trong app Tệp > Trên iPhone > Remote Desk > Nhận từ PC. App trên PC tự cập nhật khi có bản mới.")
+                if !store.hosts.isEmpty { Text("Giữ lâu một máy để quên nó.").font(.footnote).foregroundStyle(Theme.slate) }
             }
+            .padding(.horizontal, 16)  // thẳng hàng với tiêu đề
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .listStyle(.insetGrouped)
+        .background(Theme.desk.ignoresSafeArea())
         .sheet(item: $form, onDismiss: {
             if let p = pending { pending = nil; start(p.host, password: p.password) }
         }) { f in
@@ -173,21 +171,30 @@ struct ContentView: View {
         if AppUpdate.newer(v, than: AppUpdate.current) { newVersion = v } else if manual { updateNote = "Đã là bản mới nhất" }
     }
 
-    /// Dòng phụ: có trong mạng thì báo vậy (kèm chấm xanh), không thì địa chỉ đã lưu (bỏ cổng).
+    /// Mở thử mọi địa chỉ của PC đã lưu; PC đang bật thì hỏi luôn hình nền.
+    private func probe() {
+        for h in store.hosts {
+            Session.firstReachable(h.candidates(onWiFi: true), timeout: 4) { via in
+                reachable[h.address] = .some(via)
+                if let via { Task { await walls.refresh(h, via: via) } }
+            }
+        }
+    }
+
     /// true thông, false không thông, nil chưa thử
-    private func probe(_ h: SavedHost?) -> Bool? {
+    private func online(_ h: SavedHost?) -> Bool? {
         guard let h, let r = reachable[h.address] else { return nil }
         return r != nil
     }
 
-    private func detail<T>(_ m: Machine<T, NWBrowser.Result>, _ address: String?, new: String = "Trong mạng này") -> String {
-        if m.found != nil { return m.saved == nil ? new : "Trực tuyến · trong mạng này" }
-        guard let a = address else { return "" }
-        let host = { (a: String) in a.lastIndex(of: ":").map { String(a[..<$0]) } ?? a }
-        switch reachable[a] {
-        case .some(.some(let via)): return "Trực tuyến · " + (SavedHost.kind(via) == .tailscale ? "Tailscale" : host(via))
-        case .some(.none): return "Ngoại tuyến · " + host(a)
-        case .none: return host(a)
+    private func state(_ m: Machine<SavedHost, NWBrowser.Result>) -> String {
+        if m.found != nil { return m.saved == nil ? "Đang bật, chưa đăng nhập" : "Đang bật" }
+        guard let h = m.saved, let r = reachable[h.address] else { return "Đang kiểm tra…" }
+        guard let via = r else { return "Đang tắt hoặc mất mạng" }
+        switch SavedHost.kind(via) {
+        case .lan: return "Đang bật"
+        case .tailscale: return "Đang bật, qua Tailscale"
+        case .internet: return "Đang bật, qua Internet"
         }
     }
 
@@ -196,6 +203,7 @@ struct ContentView: View {
             Button(role: .destructive) {
                 store.hosts.removeAll { $0.address == h.address }
                 Keychain.delete(h.address)  // khoá thiết bị cũ: quên là phải đăng nhập lại
+                walls.forget(h.address)
             } label: {
                 Label("Quên PC này", systemImage: "trash")
             }
@@ -385,30 +393,28 @@ struct LoginSheet: View {
     }
 }
 
-/// Chưa có PC nào: việc đầu tiên là ghép bằng mã QR (hoặc nhập địa chỉ khi ở xa).
+/// Chưa có PC nào: một màn hình tắt, việc đầu tiên là ghép bằng mã QR (hoặc nhập địa chỉ khi ở xa).
 struct FirstPC: View {
     var scan: () -> Void
     var add: () -> Void
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "qrcode.viewfinder")
-                .font(.system(size: 44, weight: .light))
-                .foregroundStyle(Theme.pill)
-                .accessibilityHidden(true)
-            Text("Ghép PC đầu tiên").font(.title3.weight(.semibold))
-            Text("Trên PC mở Remote Desk, bấm \"Ghép iPhone bằng mã QR\" rồi quét. Không cần nhập IP hay mật khẩu.")
-                .font(.subheadline)
-                .foregroundStyle(Theme.slate)
-                .multilineTextAlignment(.center)
-            Button(action: scan) {
-                Label("Quét mã QR trên PC", systemImage: "qrcode.viewfinder").frame(maxWidth: 240)
+        VStack(alignment: .leading, spacing: 10) {
+            Monitor(on: false) {
+                LinearGradient(colors: [Color(UIColor(hex: 0x2A3038)), Color(UIColor(hex: 0x14181C))], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .overlay(Image(systemName: "qrcode.viewfinder").font(.system(size: 60, weight: .ultraLight)).foregroundStyle(.white.opacity(0.8)))
             }
-            .primaryStyle()
+            .frame(maxWidth: 420)
+            .accessibilityHidden(true)
+            Text("Ghép PC đầu tiên").font(.title2.weight(.bold)).padding(.top, 8)
+            Text("Trên PC mở Remote Desk, bấm \"Ghép iPhone bằng mã QR\" rồi quét. Không cần nhập IP hay mật khẩu.")
+                .foregroundStyle(Theme.slate)
+            HStack(spacing: 12) {
+                Button("Quét mã QR", action: scan).primaryStyle()
+                Button("Nhập địa chỉ", action: add).secondaryStyle()
+            }
             .controlSize(.large)
-            Button("Nhập địa chỉ PC", action: add)
-                .font(.subheadline)
-                .buttonStyle(.borderless)  // trong một dòng List: chỉ nút được chạm mới chạy
+            .padding(.vertical, 6)
             HStack(spacing: 8) {
                 ProgressView()
                 Text("Đang tìm PC trong mạng…")
@@ -416,46 +422,51 @@ struct FirstPC: View {
             .font(.footnote)
             .foregroundStyle(Theme.slate)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 20)
     }
 }
 
-/// Một máy: ô biểu tượng màu thương hiệu, tên, tình trạng (chấm xanh khi có trong mạng), nút vào.
-struct DeviceRow: View {
+/// Một PC: màn hình của nó, bên dưới là tên và tình trạng.
+struct MachineTile<Screen: View>: View {
     let name: String
-    let detail: String
-    let icon: String
-    var online = false
-    var offline = false  // đã thử mà không thông (chưa thử thì không chấm)
-    var busy = false
+    let state: String
+    let busy: Bool
+    @ViewBuilder let screen: Screen
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            screen
+            HStack(spacing: 8) {
+                Text(name).font(.headline).foregroundStyle(Theme.ink).lineLimit(1).layoutPriority(1)
+                Spacer(minLength: 0)
+                if busy { ProgressView() } else { Text(state).font(.subheadline).foregroundStyle(Theme.slate).lineLimit(1) }
+            }
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Chạm để kết nối")
+    }
+}
+
+/// iPhone, iPad khác bật TrollVNC: điện thoại nhỏ tô màu theo tên, tên, tình trạng.
+struct PhoneRow: View {
+    let name: String
+    let on: Bool
+    let busy: Bool
 
     var body: some View {
         HStack(spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(.white)
-                .frame(width: 42, height: 42)
-                .background(Theme.brand, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            Wallpaper(pic: nil, name: name, on: on)
+                .frame(width: 30, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .padding(3)
+                .background(Theme.bezel, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             VStack(alignment: .leading, spacing: 3) {
                 Text(name).font(.headline).foregroundStyle(Theme.ink).lineLimit(1)
-                HStack(spacing: 6) {
-                    if online || offline { Circle().fill(online ? Color.green : Color.gray).frame(width: 7, height: 7) }
-                    Text(detail).font(.subheadline).foregroundStyle(Theme.slate).lineLimit(1)
-                }
+                Text(on ? "Đang bật" : "Không thấy trong mạng").font(.subheadline).foregroundStyle(Theme.slate)
             }
             Spacer(minLength: 8)
-            if busy {
-                ProgressView()
-            } else {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(Theme.pill, in: Circle())
-            }
+            if busy { ProgressView() }
         }
-        .padding(.vertical, 6)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityHint("Chạm để kết nối")
@@ -485,9 +496,13 @@ struct UpdateRow: View {
     }
 }
 
-/// Cài đặt dùng chung cho mọi PC (cùng khoá UserDefaults với Session, áp dụng từ lần kết nối sau);
-/// trong lúc điều khiển vẫn chỉnh được ở bảng bên trái.
+/// Cài đặt dùng chung cho mọi PC (cùng khoá UserDefaults với Session, áp dụng từ lần kết nối sau; trong lúc điều khiển
+/// vẫn chỉnh được ở bảng bên trái), phiên bản và cập nhật.
 struct SettingsView: View {
+    let newVersion: String?
+    let updateNote: String?  // kết quả lần bấm "Kiểm tra cập nhật"
+    var checkUpdate: () -> Void
+    @Environment(\.dismiss) private var dismiss
     @AppStorage("sensitivity") private var sensitivity = 2.2
     @AppStorage("lookSens") private var lookSens = 1.5
     @AppStorage("keysHidden") private var keysHidden = false
@@ -501,7 +516,32 @@ struct SettingsView: View {
     @State private var confirmReset = false
 
     var body: some View {
+        NavigationView {
+            form
+                .navigationTitle("Cài đặt")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Xong") { dismiss() } } }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private var form: some View {
         Form {
+            Section {
+                if let newVersion { UpdateRow(version: newVersion) } else {
+                    Button(action: checkUpdate) {
+                        HStack {
+                            Text("Kiểm tra cập nhật")
+                            Spacer()
+                            if let updateNote { Text(updateNote).foregroundStyle(Theme.slate) }
+                        }
+                    }
+                }
+                LabeledRow("Phiên bản", value: AppUpdate.current)
+                Link("Tải bản cho PC và TV", destination: AppUpdate.page)
+            } header: { Text("Ứng dụng") } footer: {
+                Text("App trên PC tự cập nhật khi có bản mới. File PC gửi xuống nằm trong app Tệp > Trên iPhone > Remote Desk > Nhận từ PC.")
+            }
             Section {
                 SliderRow(title: "Độ nhạy trackpad", value: String(format: "%.1f×", sensitivity), v: $sensitivity, range: 0.5...6)
                 SliderRow(title: "Độ nhạy camera (vuốt xoay)", value: String(format: "%.1f×", lookSens), v: $lookSens, range: 0.3...6)
@@ -536,7 +576,6 @@ struct SettingsView: View {
                 Text("Chất lượng hình (độ phân giải, khung/s, bitrate) lưu trên PC, chỉnh trong lúc điều khiển: bảng bên trái > Chất lượng hình.")
             }
         }
-        .navigationTitle("Cài đặt")
         .confirmationDialog("Khôi phục cài đặt mặc định?", isPresented: $confirmReset, titleVisibility: .visible) {
             Button("Khôi phục", role: .destructive) {
                 for k in ["sensitivity", "lookSens", "keysHidden", "keyFade", "stats", "barFade", "sideRails", "gyro", "gyroSens", "gyroInvertY"] {

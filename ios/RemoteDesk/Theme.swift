@@ -1,17 +1,17 @@
 import SwiftUI
 import UIKit
 
-/// Màu của hệ thống iOS (tự đổi sáng/tối, theo cả chế độ tương phản cao) và xanh nhấn #0071E3 như bản PC.
+/// Màu của hệ thống iOS (tự đổi sáng/tối, theo cả chế độ tương phản cao); xanh nhấn, viền máy, đèn nguồn như app PC.
 /// Lớp nổi trên hình (nút, dải thông số, bảng điều khiển) dùng kính lỏng thật trên iOS 26, lớp mờ trên bản cũ hơn.
 enum Theme {
     static let fill = Color(UIColor.tertiarySystemFill)
     static let ink = Color(UIColor.label)
     static let slate = Color(UIColor.secondaryLabel)
-    static let link = dyn(0x0066CC, 0x2997FF)
-    static let pill = dyn(0x0071E3, 0x0A84FF)
-    /// Màu thương hiệu (biểu tượng app): xanh trời sang tím.
-    static let brand = LinearGradient(colors: [Color(UIColor(hex: 0x4FACFE)), Color(UIColor(hex: 0x7B3FD1))],
-                                      startPoint: .topLeading, endPoint: .bottomTrailing)
+    static let link = dyn(0x0A66D8, 0x2F86F6)
+    static let pill = dyn(0x0A66D8, 0x2974D4)
+    static let desk = Color(UIColor.systemGroupedBackground)
+    static let bezel = dyn(0x1A1D21, 0x2C3137)  // bản tối: nền đen tuyền nên viền máy sáng hơn
+    static let led = dyn(0x3AD07E, 0x3AD07E), ledOff = dyn(0x6A727A, 0x6A727A)
     /// Nút keymap vẽ bằng UIKit trên hình: rãnh mờ rgba(210,210,215,0.64), chữ đen 72%.
     static let uiOverlay = UIColor.dyn(0xD2D2D7, 0x424245, alpha: 0.64)
     static let uiOverlayInk = UIColor.dyn(0x000000, 0xFFFFFF, alpha: 0.72)
@@ -60,6 +60,11 @@ extension View {
     /// Màn điều khiển: ẩn thanh Home, hoãn cử chỉ hệ thống ở mép để vuốt trong game không bị thoát (iOS 16+).
     @ViewBuilder func gameScreen() -> some View {
         if #available(iOS 16, *) { persistentSystemOverlays(.hidden).defersSystemGestures(on: .all) } else { self }
+    }
+
+    /// Form trong tấm thấp (màn ngang): bỏ khoảng trống dưới thanh tiêu đề (iOS 17+).
+    @ViewBuilder func tightTop() -> some View {
+        if #available(iOS 17, *) { contentMargins(.top, 8, for: .scrollContent) } else { self }
     }
 
     /// Lớp nổi trên hình: kính lỏng trên iOS 26, lớp mờ trên bản cũ. Luôn tối: hình game phía sau thường tối,

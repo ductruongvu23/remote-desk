@@ -2,14 +2,16 @@ package vn.vdt.remotedesk.tv
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.Dialog
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.Drawable
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.StateListDrawable
+import android.graphics.drawable.ColorDrawable
 import android.hardware.input.InputManager
 import android.net.Uri
 import android.net.nsd.NsdManager
@@ -21,8 +23,12 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -31,317 +37,339 @@ import java.net.InetSocketAddress
 import java.net.Socket
 
 /**
- * Màn đầu cho TV, đi bằng remote, bàn phím hoặc tay cầm (D-pad/cần chọn, A/Enter mở, B/Esc quay lại, Y/Delete quên PC).
- * Cột trái: PC đã lưu (kèm trực tuyến/ngoại tuyến) và PC tìm thấy trong mạng (mDNS _remotedesk._tcp).
- * Cột phải: cập nhật app, kết nối bằng địa chỉ + tài khoản PC (lần đầu), cài đặt.
+ * Màn đầu cho TV: mỗi PC là một màn hình mang hình nền của nó, máy đang chọn phủ kín màn. PC đã lưu và PC vừa thấy trong mạng
+ * (mDNS _remotedesk._tcp) nằm chung một hàng, sau cùng là Thêm PC và Cài đặt. Đi bằng remote, bàn phím hoặc tay cầm: trái phải để
+ * chọn, OK/A/Enter để vào, giữ OK hoặc Y/Delete để quên PC.
  * Mở bằng tay cầm (PadReceiver) thì tự vào PC dùng gần nhất nếu PC đó đang bật.
  */
 class MainActivity : Activity() {
-    companion object { @Volatile var visible = false }
+    companion object {
+        @Volatile var visible = false
+        private const val WIDE = 184  // bề ngang màn hình của một PC, dp
+    }
+
+    /** Đã lưu thì có địa chỉ; mới thấy trong mạng thì có nsd. on: đang bật, null là chưa biết. */
+    private class Pc(val name: String, val addr: String?, val nsd: NsdServiceInfo?, var on: Boolean?, var pic: Bitmap?) {
+        val key get() = addr ?: "nsd:$name"
+        lateinit var screen: Screen
+    }
 
     private val prefs by lazy { getSharedPreferences("rd", Context.MODE_PRIVATE) }
     private val nsd by lazy { getSystemService(Context.NSD_SERVICE) as NsdManager }
     private val input by lazy { getSystemService(Context.INPUT_SERVICE) as InputManager }
-    private val dp by lazy { resources.displayMetrics.density }
-    private lateinit var found: LinearLayout
-    private lateinit var saved: LinearLayout
-    private lateinit var addr: EditText
-    private lateinit var user: EditText
-    private lateinit var pass: EditText
-    private lateinit var padChip: TextView
-    private lateinit var update: LinearLayout
-    private lateinit var updateText: TextView
-    private lateinit var updateBtn: TextView
-    private lateinit var settings: LinearLayout
+    private lateinit var stage: Stage
+    private lateinit var padText: TextView
+    private lateinit var row: LinearLayout
+    private var pcs = listOf<Pc>()
+    private val lan = LinkedHashMap<String, NsdServiceInfo>()  // PC đang thấy trong mạng, theo tên
+    private var chosen = ""  // khoá của ô đang chọn
+    private var describe = {}  // viết lại tên, trạng thái, hình nền của ô đang chọn
+    private var settings: LinearLayout? = null  // danh sách trong tấm Cài đặt đang mở
+    private var settingsSheet: Dialog? = null
     private var release: Updater.Release? = null
-    private var installing = false
+    private var progress: String? = null  // đang tải, đang cài bản mới
+    private var updateBox: TextView? = null
     private var discovery: NsdManager.DiscoveryListener? = null
     private var autoConnect = false  // mở bằng tay cầm: vào thẳng PC gần nhất
-    private var probeRound = 0
     private val padListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(id: Int) = showPad()
         override fun onInputDeviceRemoved(id: Int) = showPad()
         override fun onInputDeviceChanged(id: Int) {}
     }
-
-    // ---- màu, kiểu ----
-    private val bg = 0xFF0E0E11.toInt()
-    private val card = 0xFF1C1C21.toInt()
-    private val cardFocus = 0xFF2E2E36.toInt()
-    private val blue = 0xFF0A84FF.toInt()
-    private val green = 0xFF30D158.toInt()
-    private val grey = 0xFF8E8E93.toInt()
-    private val white = 0xFFFFFFFF.toInt()
-
-    private fun round(color: Int, r: Float = 18f, stroke: Int = 0) = GradientDrawable().apply {
-        cornerRadius = r * dp
-        setColor(color)
-        if (stroke != 0) setStroke((3 * dp).toInt(), stroke)
-    }
-
-    /** Nền đổi khi được chọn: nhìn từ xa trên TV vẫn biết đang ở đâu. */
-    private fun focusBg(normal: Int, focused: Int, r: Float = 18f): Drawable = StateListDrawable().apply {
-        addState(intArrayOf(android.R.attr.state_focused), round(focused, r, white))
-        addState(intArrayOf(android.R.attr.state_pressed), round(focused, r))
-        addState(intArrayOf(), round(normal, r))
-    }
-
-    private fun focusable(v: View, scale: Float = 1.03f) = v.apply {
-        isFocusable = true
-        isClickable = true
-        setOnFocusChangeListener { x, f -> x.animate().scaleX(if (f) scale else 1f).scaleY(if (f) scale else 1f).setDuration(120).start() }
+    private val probing = object : Runnable {
+        override fun run() { probe(); stage.postDelayed(this, 15_000) }
     }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         autoConnect = intent.getBooleanExtra("pad", false)
-        val p = (32 * dp).toInt()
-
-        // tiêu đề
-        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(text("Remote Desk", 34f, white, bold = true))
-            addView(text("Điều khiển PC Windows bằng remote, chuột, bàn phím hoặc tay cầm  ·  v${Updater.current(this@MainActivity)}", 15f, grey))
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        padChip = text("", 15f, white).apply {
-            setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
+        stage = Stage(this)
+        padText = label("", 15f, SLATE)
+        row = LinearLayout(this).apply {
+            gravity = Gravity.BOTTOM
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(47), dp(28), dp(52), dp(24))  // ô đang chọn lớn lên phía trên
         }
-        header.addView(padChip)
-
-        // cột trái: máy tính
-        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        left.addView(section("Máy tính đã lưu"))
-        saved = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        left.addView(saved)
-        left.addView(section("Tìm thấy trong mạng"))
-        found = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        left.addView(found)
-
-        // cột phải: cập nhật, kết nối bằng địa chỉ, cài đặt
-        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        update = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = round(0xFF0B2A4A.toInt())
-            setPadding((20 * dp).toInt(), (16 * dp).toInt(), (20 * dp).toInt(), (16 * dp).toInt())
-            visibility = View.GONE
-        }
-        updateText = text("", 17f, white)
-        updateBtn = pill("Cập nhật ngay", blue) { installUpdate() }
-        update.addView(updateText)
-        update.addView(updateBtn, LinearLayout.LayoutParams(-2, -2).apply { topMargin = (10 * dp).toInt() })
-        right.addView(update, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (12 * dp).toInt() })
-
-        right.addView(section("Kết nối bằng địa chỉ"))
-        val form = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = round(card)
-            setPadding((20 * dp).toInt(), (12 * dp).toInt(), (20 * dp).toInt(), (20 * dp).toInt())
-        }
-        addr = field("IP hoặc tên miền của PC, ví dụ 192.168.1.6", InputType.TYPE_TEXT_VARIATION_URI)
-        user = field("Tên đăng nhập (tài khoản tạo trên PC)", InputType.TYPE_TEXT_VARIATION_NORMAL)
-        pass = field("Mật khẩu (chỉ cần lần đầu)", InputType.TYPE_TEXT_VARIATION_PASSWORD).apply {
-            imeOptions = EditorInfo.IME_ACTION_GO
-            setOnEditorActionListener { _, _, _ -> open(addr.text.toString()); true }
-        }
-        listOf(addr, user, pass).forEach { form.addView(it, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (8 * dp).toInt() }) }
-        form.addView(pill("Kết nối", blue) { open(addr.text.toString()) }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = (14 * dp).toInt() })
-        right.addView(form)
-
-        right.addView(section("Cài đặt"))
-        settings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        right.addView(settings)
-        fillSettings()
-
-        val cols = LinearLayout(this)
-        cols.addView(left, LinearLayout.LayoutParams(0, -2, 1.15f).apply { rightMargin = p })
-        cols.addView(right, LinearLayout.LayoutParams(0, -2, 1f))
-
-        val page = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(p * 2, p, p * 2, p)
-            addView(header)
-            addView(cols, LinearLayout.LayoutParams(-1, -2).apply { topMargin = (8 * dp).toInt() })
-            addView(text("D-pad hoặc cần: chọn   ·   A / Enter: mở   ·   B / Esc: quay lại   ·   Y / Delete hoặc giữ lâu: quên PC   ·   " +
-                "Trong lúc điều khiển, nút Quay lại hoặc Select + Start mở menu", 14f, grey, top = 28))
-        }
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(bg)
-            isFillViewport = true
-            addView(page)
+        setContentView(FrameLayout(this).apply {
+            addView(stage, FrameLayout.LayoutParams(-1, -1))
+            addView(padText, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { topMargin = dp(28); rightMargin = dp(52) })
+            addView(scroller(row), FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         })
     }
 
     override fun onNewIntent(i: Intent) {
         super.onNewIntent(i)
         if (i.action == Updater.ACTION_DONE) return installResult(i)
-        if (i.getBooleanExtra("pad", false)) { autoConnect = true; showSaved() }
+        if (i.getBooleanExtra("pad", false)) { autoConnect = true; probe() }
     }
 
     override fun onResume() {
         super.onResume()
         visible = true
         input.registerInputDeviceListener(padListener, null)
+        lan.clear()
+        hosts().firstOrNull()?.let { if (it != pcs.firstOrNull()?.addr) chosen = it }  // vừa vào một PC khác rồi quay về: chọn PC đó
+        fillRow()
         showPad()
-        showSaved()
-        fillSettings()  // quay lại từ màn cấp quyền
-        found.removeAllViews()
-        found.addView(note("Đang tìm PC có mở Remote Desk…"))
+        settings?.let(::fillSettings)  // quay lại từ màn cấp quyền
         discovery = object : NsdManager.DiscoveryListener {
-            override fun onServiceFound(s: NsdServiceInfo) { runOnUiThread { addFound(s) } }
-            override fun onServiceLost(s: NsdServiceInfo) {
-                runOnUiThread { found.findViewWithTag<View>("nsd:" + s.serviceName)?.let(found::removeView) }
-            }
+            override fun onServiceFound(s: NsdServiceInfo) { runOnUiThread { if (lan.put(s.serviceName, s) == null) fillRow() } }  // mỗi card mạng báo một lần
+            override fun onServiceLost(s: NsdServiceInfo) { runOnUiThread { if (lan.remove(s.serviceName) != null) fillRow() } }
             override fun onDiscoveryStarted(t: String) {}
             override fun onDiscoveryStopped(t: String) {}
             override fun onStartDiscoveryFailed(t: String, e: Int) {}
             override fun onStopDiscoveryFailed(t: String, e: Int) {}
         }
         nsd.discoverServices("_remotedesk._tcp", NsdManager.PROTOCOL_DNS_SD, discovery)
+        stage.post(probing)
         if (System.currentTimeMillis() - prefs.getLong("updAt", 0) > 6 * 3600_000L || release != null) checkUpdate(false)
     }
 
     override fun onPause() {
         visible = false
+        stage.removeCallbacks(probing)
         input.unregisterInputDeviceListener(padListener)
         discovery?.let { runCatching { nsd.stopServiceDiscovery(it) } }
         discovery = null
         super.onPause()
     }
 
-    // ---- danh sách PC ----
+    // ---- hàng máy ----
 
-    private fun addFound(s: NsdServiceInfo) {
-        if (found.findViewWithTag<View>("nsd:" + s.serviceName) != null) return  // mỗi card mạng báo một lần: không lặp
-        if ((found.getChildAt(0)?.tag as? String)?.startsWith("nsd:") != true) found.removeAllViews()
-        found.addView(pcCard(s.serviceName, "Trong mạng · chọn để kết nối", green, {
-            @Suppress("DEPRECATION")
-            nsd.resolveService(s, object : NsdManager.ResolveListener {
-                override fun onServiceResolved(r: NsdServiceInfo) { runOnUiThread { open("${r.host.hostAddress}:${r.port}") } }
-                override fun onResolveFailed(r: NsdServiceInfo, e: Int) {
-                    runOnUiThread { toast("Không lấy được địa chỉ PC này. Nhập IP ở ô bên phải.") }
-                }
-            })
-        }, null).apply { tag = "nsd:" + s.serviceName })
-    }
+    private fun hosts() = prefs.getString("hosts", "")!!.split("\n").filter { it.isNotEmpty() }
 
-    private fun showPad() {
-        val p = PadReceiver.pads()
-        padChip.text = if (p.isEmpty()) "Chưa có tay cầm" else "● Tay cầm: ${p[0].name}"
-        padChip.setTextColor(if (p.isEmpty()) grey else green)
-        padChip.background = round(if (p.isEmpty()) card else 0xFF12321C.toInt(), 30f)
-    }
-
-    private fun showSaved() {
-        saved.removeAllViews()
-        val round = ++probeRound
-        var focusedPad = false
-        val hosts = prefs.getString("hosts", "")!!.split("\n").filter { it.isNotEmpty() }
-        if (hosts.isEmpty()) saved.addView(note("Chưa có. Chọn PC tìm thấy trong mạng, hoặc nhập địa chỉ ở bên phải."))
-        for ((idx, h) in hosts.withIndex()) {
-            val forget = {  // hỏi trước: quên là phải nhập lại mật khẩu bằng remote
-                android.app.AlertDialog.Builder(this).setTitle("Quên $h?")
-                    .setMessage("Lần sau kết nối PC này phải nhập lại tài khoản.")
-                    .setPositiveButton("Quên") { _, _ ->
-                        prefs.edit().putString("hosts", hosts.filter { it != h }.joinToString("\n")).remove("tok:$h").remove("pin:$h").apply()
-                        toast("Đã quên $h")
-                        showSaved()
-                    }
-                    .setNegativeButton("Huỷ", null).show()
-                Unit
-            }
-            val c = pcCard(h, "Đang kiểm tra…", grey, { open(h) }, forget)
-            saved.addView(c)
-            Thread {  // mở thử cổng của PC: thông là app trên PC đang chạy
-                val up = Proto.hostPort(h)?.let { (host, port) ->
-                    runCatching { Socket().use { it.connect(InetSocketAddress(host, port), 2000) } }.isSuccess
-                } ?: false
-                runOnUiThread {
-                    if (round != probeRound) return@runOnUiThread
-                    setStatus(c, if (up) "● Trực tuyến" else "○ Ngoại tuyến", if (up) green else grey)
-                    if (up && autoConnect && idx == 0 && prefs.getString("tok:$h", null) != null) {
-                        autoConnect = false
-                        return@runOnUiThread open(h)
-                    }
-                    if (up && !focusedPad && PadReceiver.pads().isNotEmpty()) { focusedPad = true; c.requestFocus() }
-                }
-            }.start()
+    private fun fillRow() {
+        val keep = chosen
+        val old = pcs.associateBy { it.key }
+        val saved = hosts().map { a ->
+            val name = prefs.getString("name:$a", null) ?: a
+            Pc(name, a, null, if (name in lan) true else old[a]?.on, old[a]?.pic)
         }
-        if (autoConnect && hosts.isEmpty()) autoConnect = false
-        if (hosts.isNotEmpty() && currentFocus == null) saved.getChildAt(0)?.requestFocus()
-    }
+        // PC đã lưu mà đang thấy trong mạng thì vẫn là một ô: gộp theo tên máy
+        pcs = saved + lan.values.filter { s -> saved.none { it.name == s.serviceName } }.map { Pc(it.serviceName, null, it, true, null) }
 
-    /** Thẻ PC: ô biểu tượng, tên, trạng thái. Y/Delete hoặc giữ lâu để quên (chỉ PC đã lưu). */
-    private fun pcCard(name: String, sub: String, subColor: Int, onClick: () -> Unit, forget: (() -> Unit)?): LinearLayout {
-        val icon = text("PC", 18f, white, bold = true).apply {
-            gravity = Gravity.CENTER
-            background = round(blue, 14f)
-        }
-        val lines = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(text(name, 21f, white, bold = true))
-            addView(text(sub, 15f, subColor, top = 2).apply { tag = "sub" })
-        }
-        return LinearLayout(this).apply {
-            tag = "pc"
-            gravity = Gravity.CENTER_VERTICAL
-            background = focusBg(card, cardFocus)
-            setPadding((16 * dp).toInt(), (14 * dp).toInt(), (16 * dp).toInt(), (14 * dp).toInt())
-            addView(icon, LinearLayout.LayoutParams((52 * dp).toInt(), (52 * dp).toInt()).apply { rightMargin = (16 * dp).toInt() })
-            addView(lines, LinearLayout.LayoutParams(0, -2, 1f))
-            focusable(this)
-            setOnClickListener { onClick() }
-            if (forget != null) {
-                setOnLongClickListener { forget(); true }
-                setOnKeyListener { _, k, e ->
+        row.removeAllViews()
+        if (pcs.isEmpty()) stage.bare()
+        for (pc in pcs) {
+            pc.screen = Screen(this, WIDE)
+            val t = add(pc.key, pc.screen, WIDE, pc.name, { showPc(pc) }) { open(pc) }
+            if (pc.addr != null) {
+                t.setOnLongClickListener { forget(pc); true }
+                t.setOnKeyListener { _, k, e ->
                     val del = k == KeyEvent.KEYCODE_BUTTON_Y || k == KeyEvent.KEYCODE_DEL || k == KeyEvent.KEYCODE_FORWARD_DEL
-                    if (del && e.action == KeyEvent.ACTION_UP) forget()
+                    if (del && e.action == KeyEvent.ACTION_UP) forget(pc)
                     del
                 }
             }
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = (10 * dp).toInt() }
+            paint(pc)
+        }
+        updateBox = null
+        release?.let { r ->
+            updateBox = action("update", progress ?: "Cập nhật", ACTION, "Có bản mới ${r.tag}",
+                "Đang dùng v${Updater.current(this)}. Bấm ${ok()} để tải và cài bản mới.") { installUpdate() }
+        }
+        val none = pcs.isEmpty()
+        action("add", "Thêm PC", 0x26FFFFFF, if (none) "Chưa có PC nào" else "Thêm PC",
+            if (none) "Mở Remote Desk trên PC cùng mạng, PC đó sẽ tự hiện ở đây. PC ở mạng khác thì bấm ${ok()} để nhập địa chỉ."
+            else "Nhập địa chỉ và tài khoản của PC ở mạng khác.") { login(null, null) }
+        action("settings", "Cài đặt", 0x26FFFFFF, "Cài đặt", "Màn hình phụ, độ phân giải, tự mở bằng tay cầm, cập nhật.") { openSettings() }
+        val at = row.findViewWithTag<View>(keep) ?: row.getChildAt(0)
+        if (!at.requestFocus()) describe()  // màn cảm ứng: không ô nào được chọn
+    }
+
+    private fun action(key: String, name: String, color: Int, title: String, note: String, click: () -> Unit): TextView {
+        val b = label(name, 16f).apply { gravity = Gravity.CENTER; background = box(color, 9) }
+        add(key, b, 128, "", { stage.say(title, note, null) }, click)
+        return b
+    }
+
+    /** show: phần trên của màn nói gì khi ô này được chọn. */
+    private fun add(key: String, face: View, w: Int, name: String, show: () -> Unit, click: () -> Unit): View {
+        if (row.childCount == 0) describe = show
+        val t = tile(face, w, Screen.tall(WIDE), name, { chosen = key; describe = show; show() }, click)
+        t.tag = key
+        row.addView(t, lp(-2, -2) { rightMargin = dp(14) })
+        return t
+    }
+
+    private fun ok() = if (PadReceiver.pads().isEmpty()) "OK" else "A"  // tên nút để vào: remote hay tay cầm
+
+    private fun showPc(pc: Pc) {
+        stage.say(pc.name, when {
+            pc.on == null -> "Đang kiểm tra…"
+            pc.on == false -> "Đang tắt hoặc mất mạng. Giữ ${ok()} để quên máy này."
+            pc.addr == null || prefs.getString("tok:${pc.addr}", null) == null -> "Đang bật. Bấm ${ok()} để đăng nhập."
+            else -> "Đang bật. Bấm ${ok()} để vào."
+        }, pc.on == true)
+        stage.wall(pc.key to pc.pic, { Walls.drawable(this, pc.pic, pc.name) }, pc.on != false)
+    }
+
+    private fun paint(pc: Pc) {
+        pc.screen.show(Walls.drawable(this, pc.pic, pc.name), pc.on != false)
+        if (chosen == pc.key) describe()
+    }
+
+    /** Mở thử cổng của từng PC đã lưu: thông là Remote Desk trên PC đang chạy. PC đang bật thì hỏi luôn hình nền. */
+    private fun probe() {
+        for ((i, a) in hosts().withIndex()) Thread {
+            fun set(f: (Pc) -> Unit) = runOnUiThread { pcs.find { it.addr == a }?.let { f(it); paint(it) } }  // hàng có thể vừa dựng lại
+            if (pcs.find { it.addr == a }?.pic == null) Walls.cached(this, a)?.let { p -> set { it.pic = p } }
+            val up = Proto.hostPort(a)?.let { (host, port) ->
+                runCatching { Socket().use { it.connect(InetSocketAddress(host, port), 2000) } }.isSuccess
+            } ?: false
+            set { it.on = up }
+            if (up && i == 0) runOnUiThread {
+                if (visible && autoConnect && prefs.getString("tok:$a", null) != null) { autoConnect = false; stream(a, prefs.getString("name:$a", null) ?: a) }
+            }
+            if (up) { val p = Walls.fetch(this, prefs, a); set { if (p != null) it.pic = p } }
+        }.start()
+        if (hosts().isEmpty()) autoConnect = false
+    }
+
+    private fun showPad() {
+        padText.text = PadReceiver.pads().firstOrNull()?.let { "Tay cầm: ${it.name}" } ?: "Chưa có tay cầm"
+        describe()  // "Bấm OK" hay "Bấm A"
+    }
+
+    private fun forget(pc: Pc) {  // hỏi trước: quên là phải nhập lại mật khẩu bằng remote
+        val a = pc.addr!!
+        AlertDialog.Builder(this).setTitle("Quên ${pc.name}?")
+            .setMessage("Lần sau vào PC này phải nhập lại tài khoản.")
+            .setPositiveButton("Quên") { _, _ ->
+                prefs.edit().putString("hosts", hosts().filter { it != a }.joinToString("\n")).remove("tok:$a").remove("pin:$a").remove("name:$a").apply()
+                Walls.forget(this, a)
+                fillRow()
+            }
+            .setNegativeButton("Huỷ", null).show()
+    }
+
+    // ---- vào PC ----
+
+    /** Có khoá thiết bị thì vào thẳng; chưa có thì hỏi tài khoản của PC. */
+    private fun open(pc: Pc) {
+        val a = pc.addr
+        if (a != null) return if (prefs.getString("tok:$a", null) != null) stream(a, pc.name) else login(pc.name, a)
+        @Suppress("DEPRECATION")
+        nsd.resolveService(pc.nsd!!, object : NsdManager.ResolveListener {
+            override fun onServiceResolved(r: NsdServiceInfo) {
+                runOnUiThread {
+                    val to = "${r.host.hostAddress}:${r.port}"
+                    if (prefs.getString("tok:$to", null) != null) stream(to, pc.name) else login(pc.name, to)
+                }
+            }
+            override fun onResolveFailed(r: NsdServiceInfo, e: Int) { runOnUiThread { toast("Không lấy được địa chỉ của ${pc.name}. Chọn Thêm PC rồi nhập IP.") } }
+        })
+    }
+
+    @Suppress("DEPRECATION")
+    private fun stream(a: String, name: String, user: String = "", pass: String = "") {
+        Walls.again(a)  // lúc quay lại hỏi hình nền mới
+        startActivity(Intent(this, StreamActivity::class.java).putExtra("addr", a).putExtra("name", name).putExtra("user", user).putExtra("pass", pass))
+        overridePendingTransition(0, 0)  // màn kế mở đầu bằng đúng hình nền và tên này
+    }
+
+    /** name, a: PC đã biết. Để trống cả hai: thêm PC bằng địa chỉ. */
+    private fun login(name: String?, a: String?) {
+        sheet(if (name != null) "Đăng nhập vào $name" else "Thêm PC", "Dùng tài khoản tạo trong app Remote Desk trên PC đó. Chỉ cần nhập lần đầu.") { d ->
+            val addr = if (a == null) field("Địa chỉ, ví dụ 192.168.1.6", InputType.TYPE_TEXT_VARIATION_URI) else null
+            val user = field("Tên đăng nhập", InputType.TYPE_TEXT_VARIATION_NORMAL)
+            val pass = field("Mật khẩu", InputType.TYPE_TEXT_VARIATION_PASSWORD)
+            val err = label("", 15f, WARN).apply { visibility = View.GONE }
+            val go = {
+                val to = a ?: Proto.normalize(addr!!.text.toString())
+                val known = to.isNotEmpty() && prefs.getString("tok:$to", null) != null
+                val bad = when {
+                    to.isEmpty() -> "Nhập địa chỉ của PC, xem dưới tên máy trong app Remote Desk trên PC đó."
+                    !known && (user.text.isBlank() || pass.text.isEmpty()) -> "Nhập cả tên và mật khẩu."
+                    else -> null
+                }
+                if (bad != null) { err.text = bad; err.visibility = View.VISIBLE }
+                else { d.dismiss(); stream(to, name ?: to, user.text.toString().trim(), pass.text.toString()) }
+            }
+            pass.imeOptions = EditorInfo.IME_ACTION_GO
+            pass.setOnEditorActionListener { _, _, _ -> go(); true }
+            addView(err)  // ở trên các ô: dưới kia đang bị bàn phím của TV che
+            listOfNotNull(addr, user, pass).forEach { addView(it, lp(-1, -2) { topMargin = dp(10) }) }
+            addView(label("Vào máy", 17f, Color.WHITE, bold = true).apply {
+                gravity = Gravity.CENTER
+                background = focusBox(ACTION)
+                isFocusable = true
+                isClickable = true
+                setPadding(dp(28), dp(12), dp(28), dp(12))
+                setOnClickListener { go() }
+            }, lp(-2, -2) { topMargin = dp(18) })
         }
     }
 
-    private fun setStatus(c: View, s: String, color: Int) {
-        c.findViewWithTag<TextView>("sub")?.apply { text = s; setTextColor(color) }
+    /** Tấm bên phải (đăng nhập, cài đặt): là một Dialog nên con trỏ ở trong tấm, nút Quay lại thì đóng. */
+    private fun sheet(title: String, note: String, fill: LinearLayout.(Dialog) -> Unit) = Dialog(this).apply {
+        val d = this
+        val scroll = ScrollView(context)
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
+        setContentView(scroll.apply {
+            isFillViewport = true
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(32), dp(36), dp(32), dp(28))
+                clipToPadding = false  // hàng cài đặt rộng hơn chữ 14 dp mỗi bên: khung chọn không bị cụt
+                addView(this@MainActivity.label(title, 26f, bold = true))
+                addView(this@MainActivity.label(note, 15f, SLATE), lp(-1, -2) { topMargin = dp(6); bottomMargin = dp(12) })
+                fill(d)
+            })
+        })
+        window!!.apply {
+            setBackgroundDrawable(ColorDrawable(DESK))
+            setGravity(Gravity.END)
+            setDimAmount(.5f)
+            @Suppress("DEPRECATION")
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or  // bàn phím của TV che nửa dưới: ô đang gõ vẫn thấy
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)  // bấm OK ở ô nào mới mở bàn phím
+        }
+        show()
+        window!!.setLayout(dp(420), ViewGroup.LayoutParams.MATCH_PARENT)
+        scroll.post { scroll.getFocusables(View.FOCUS_DOWN).find { it !== scroll }?.requestFocus() }  // không thì con trỏ nằm ở khung cuộn, không thấy đâu
     }
 
     // ---- cài đặt ----
 
-    private fun fillSettings() {
-        val focused = settings.indexOfChild(settings.findFocus())
-        settings.removeAllViews()
-        val auto = prefs.getBoolean("autoOpen", true)
-        val onOff = { k: String -> if (prefs.getBoolean(k, false)) "Bật" else "Tắt" }
-        val flip = { k: String -> prefs.edit().putBoolean(k, !prefs.getBoolean(k, false)).apply() }
-        val rows = listOf<Pair<Triple<String, String, String>, () -> Unit>>(
-            Triple("TV làm màn hình thứ 2 của PC", "Cần driver màn hình ảo trên PC", onOff("disp2")) to { flip("disp2") },
-            Triple("Khớp độ phân giải PC với TV", "Nét nhất: PC tạm đổi độ phân giải trong lúc điều khiển", onOff("match")) to { flip("match") },
-            Triple("Tự mở khi bật tay cầm", if (auto && !canAutoOpen()) "Cần cấp quyền \"Hiển thị trên ứng dụng khác\"" else "Bật hoặc cắm tay cầm là mở Remote Desk",
-                if (auto) "Bật" else "Tắt") to { toggleAutoOpen() },
-            Triple("Kiểm tra cập nhật", "Đang dùng v${Updater.current(this)}", "Kiểm tra") to { checkUpdate(true) },
-        )
-        for ((t, act) in rows) {
-            val (title, sub, value) = t
-            settings.addView(LinearLayout(this).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                background = focusBg(card, cardFocus)
-                setPadding((20 * dp).toInt(), (12 * dp).toInt(), (16 * dp).toInt(), (12 * dp).toInt())
-                addView(LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(text(title, 18f, white))
-                    addView(text(sub, 14f, grey, top = 2))
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(text(value, 15f, if (value == "Bật") green else white, bold = true).apply {
-                    setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
-                    background = round(if (value == "Bật") 0xFF12321C.toInt() else 0xFF2C2C30.toInt(), 30f)
-                })
-                focusable(this, 1.02f)
-                setOnClickListener { act(); fillSettings() }
-            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = (8 * dp).toInt() })
+    private fun openSettings() {
+        settingsSheet = sheet("Cài đặt", "Remote Desk v${Updater.current(this)}") { d ->
+            val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            addView(list, lp(-1, -2) { leftMargin = -dp(14); rightMargin = -dp(14) })
+            settings = list
+            fillSettings(list)
+            d.setOnDismissListener { settings = null; settingsSheet = null }
         }
-        if (focused >= 0) settings.getChildAt(focused)?.requestFocus()
+    }
+
+    private fun fillSettings(list: LinearLayout) {
+        val at = list.indexOfChild(list.focusedChild)
+        list.removeAllViews()
+        val auto = prefs.getBoolean("autoOpen", true)
+        fun add(title: String, note: String, value: String, act: () -> Unit) = list.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = focusBox(0)
+            setPadding(dp(14), dp(11), dp(14), dp(11))
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(this@MainActivity.label(title, 17f))
+                addView(this@MainActivity.label(note, 14f, SLATE))
+            }, lp(0, -2, 1f))
+            addView(this@MainActivity.label(value, 16f, if (value == "Bật") LED else SLATE, bold = true), lp(-2, -2) { leftMargin = dp(14) })
+            isFocusable = true
+            isClickable = true
+            setOnClickListener { act(); settings?.let(::fillSettings) }
+        }, lp(-1, -2) { bottomMargin = dp(4) })
+        fun flip(key: String, title: String, note: String) = prefs.getBoolean(key, false).let { on ->
+            add(title, note, if (on) "Bật" else "Tắt") { prefs.edit().putBoolean(key, !on).apply() }
+        }
+        flip("disp2", "TV làm màn hình thứ 2 của PC", "PC cần có driver màn hình ảo")
+        flip("match", "Khớp độ phân giải PC với TV", "Nét nhất: PC tạm đổi độ phân giải trong lúc điều khiển")
+        add("Tự mở khi bật tay cầm", if (auto && !canAutoOpen()) "Cần cấp quyền \"Hiển thị trên ứng dụng khác\"" else "Bật hoặc cắm tay cầm là mở Remote Desk",
+            if (auto) "Bật" else "Tắt") { toggleAutoOpen() }
+        add("Kiểm tra cập nhật", "Tải và cài ngay trong app", "") { checkUpdate(true) }
+        if (at >= 0) list.getChildAt(at)?.requestFocus()
     }
 
     private fun canAutoOpen() = Build.VERSION.SDK_INT < 29 || Settings.canDrawOverlays(this)
@@ -367,35 +395,32 @@ class MainActivity : Activity() {
             runOnUiThread {
                 r.onSuccess { rel ->
                     prefs.edit().putLong("updAt", System.currentTimeMillis()).apply()
+                    val news = rel?.tag != release?.tag
                     release = rel
-                    if (rel == null) { update.visibility = View.GONE; if (manual) toast("Đang dùng bản mới nhất (v${Updater.current(this)})") }
-                    else if (!installing) {
-                        update.visibility = View.VISIBLE
-                        updateText.text = "Có bản mới ${rel.tag} (đang dùng v${Updater.current(this)})"
-                        updateBtn.text = "Cập nhật ngay"
-                        if (manual) updateBtn.requestFocus()
-                    }
+                    if (manual && rel == null) toast("Đang dùng bản mới nhất (v${Updater.current(this)})")
+                    if (manual && rel != null) { settingsSheet?.dismiss(); chosen = "update" }  // đưa tới thẳng ô Cập nhật
+                    if (news || (manual && rel != null)) fillRow()
                 }.onFailure { if (manual) toast("Không kiểm tra được: ${it.message}") }
             }
         }.start()
     }
 
+    private fun step(s: String?) { progress = s; updateBox?.text = s ?: "Cập nhật" }
+
     private fun installUpdate() {
         val r = release ?: return
-        if (installing) return
+        if (progress != null) return
         if (!packageManager.canRequestPackageInstalls()) {
-            toast("Cho phép Remote Desk cài ứng dụng, rồi quay lại bấm Cập nhật ngay")
+            toast("Cho phép Remote Desk cài ứng dụng, rồi quay lại bấm Cập nhật")
             runCatching { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
             return
         }
-        installing = true
-        updateBtn.text = "Đang tải…"
+        step("Đang tải…")
         Thread {
-            val res = runCatching { Updater.install(this, r) { pct -> runOnUiThread { updateBtn.text = if (pct >= 0) "Đang tải $pct%" else "Đang tải…" } } }
+            val res = runCatching { Updater.install(this, r) { pct -> runOnUiThread { step(if (pct >= 0) "Đang tải $pct%" else "Đang tải…") } } }
             runOnUiThread {
-                res.onSuccess { updateBtn.text = "Đang cài…" }.onFailure {
-                    installing = false
-                    updateBtn.text = "Thử lại"
+                res.onSuccess { step("Đang cài…") }.onFailure {
+                    step(null)
                     toast("Cập nhật lỗi: ${it.message}")
                 }
             }
@@ -411,8 +436,7 @@ class MainActivity : Activity() {
             }
             PackageInstaller.STATUS_SUCCESS -> Unit
             else -> {
-                installing = false
-                updateBtn.text = "Thử lại"
+                step(null)
                 val msg = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: ""
                 val sig = st == PackageInstaller.STATUS_FAILURE_CONFLICT || msg.contains("signature", true) || msg.contains("INCOMPATIBLE", true)
                 toast(if (sig) "Bản đang cài ký khoá khác (bản trước v1.6). Gỡ Remote Desk một lần rồi cài APK mới, từ đó cập nhật trong app được."
@@ -421,63 +445,19 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---- kết nối ----
-
-    /** Có khoá thiết bị thì vào thẳng; chưa có thì cần tài khoản của PC. */
-    private fun open(raw: String) {
-        val a = Proto.normalize(raw)
-        if (a.isEmpty()) { addr.requestFocus(); return toast("Nhập địa chỉ PC") }
-        if (prefs.getString("tok:$a", null) == null && pass.text.isEmpty()) {
-            addr.setText(a)
-            user.requestFocus()
-            return toast("Lần đầu kết nối PC này: nhập tài khoản tạo trên cửa sổ Remote Desk ở PC rồi bấm Kết nối")
-        }
-        startActivity(Intent(this, StreamActivity::class.java).putExtra("addr", a)
-            .putExtra("user", user.text.toString().trim()).putExtra("pass", pass.text.toString()))
-        pass.setText("")
-    }
-
     // ---- view nhỏ ----
 
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
 
-    private fun text(s: String, size: Float, color: Int, top: Int = 0, bold: Boolean = false) = TextView(this).apply {
-        text = s
-        textSize = size
-        setTextColor(color)
-        if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setPadding(0, (top * dp).toInt(), 0, 0)
-    }
-
-    private fun section(s: String) = text(s.uppercase(), 14f, grey, bold = true).apply {
-        letterSpacing = 0.08f
-        setPadding(0, (24 * dp).toInt(), 0, (10 * dp).toInt())
-    }
-
-    private fun note(s: String) = text(s, 16f, grey).apply {
-        background = round(card)
-        setPadding((20 * dp).toInt(), (16 * dp).toInt(), (20 * dp).toInt(), (16 * dp).toInt())
-    }
-
-    private fun pill(label: String, color: Int, onClick: () -> Unit) = text(label, 18f, white, bold = true).apply {
-        gravity = Gravity.CENTER
-        background = focusBg(color, color, 30f)
-        setPadding((28 * dp).toInt(), (12 * dp).toInt(), (28 * dp).toInt(), (12 * dp).toInt())
-        focusable(this, 1.05f)
-        setOnClickListener { onClick() }
-    }
-
     private fun field(hint: String, variation: Int) = EditText(this).apply {
         this.hint = hint
-        textSize = 18f
+        textSize = 17f
         setSingleLine()
         inputType = InputType.TYPE_CLASS_TEXT or variation
-        setTextColor(white)
-        setHintTextColor(grey)
-        background = StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused), round(0xFF2C2C30.toInt(), 12f, blue))
-            addState(intArrayOf(), round(0xFF2C2C30.toInt(), 12f))
-        }
-        setPadding((16 * dp).toInt(), (12 * dp).toInt(), (16 * dp).toInt(), (12 * dp).toInt())
+        typeface = Typeface.DEFAULT  // ô mật khẩu tự đổi sang chữ máy đánh chữ
+        setTextColor(INK)
+        setHintTextColor(LED_OFF)
+        background = focusBox(BTN)
+        setPadding(dp(16), dp(12), dp(16), dp(12))
     }
 }

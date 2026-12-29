@@ -133,5 +133,8 @@ object Proto {
     /** Bản trên GitHub có mới hơn bản đang cài không (bản dev/không đọc được thì không báo). */
     fun newer(remote: String, local: String): Boolean = versionCode(local).let { l -> l > 0 && versionCode(remote) > l }
 
+    /** Sắc độ 0..359 của PC chưa có hình nền, tính theo tên: cùng số với app PC (name_hue) và iPhone. */
+    fun hue(name: String): Int = (name.toByteArray().fold(0) { h, b -> h * 31 + (b.toInt() and 255) }.toUInt() % 360u).toInt()
+
     fun sha256(b: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
 }

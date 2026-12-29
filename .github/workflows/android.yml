@@ -2,7 +2,7 @@ name: Android TV build
 
 on:
   push:  # nhánh nào cũng chạy khi đổi app TV
-    paths: ['android/**', '.github/workflows/android.yml']
+    paths: ['android/**', 'tests/tv_test.py', '.github/workflows/android.yml']
   workflow_dispatch:
 
 jobs:
@@ -28,3 +28,44 @@ jobs:
         with:
           name: test-report
           path: android/app/build/reports
+
+  emulator:  # bấm remote đi qua từng màn trên máy ảo Android TV, nối vào PC giả, chụp ảnh
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: RemoteDesk-AndroidTV
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Mở máy ảo Android TV 1080p
+        env:
+          IMG: system-images;android-34;android-tv;x86
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          echo "$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin" | tr : '\n' >> "$GITHUB_PATH"
+          export PATH="$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"  # máy GitHub đặt XDG_CONFIG_HOME nên avdmanager để chỗ khác
+          mkdir -p "$ANDROID_AVD_HOME" shots
+          pip install -q aiohttp cryptography av numpy pillow & PIP=$!
+          yes | sdkmanager --install emulator platform-tools "$IMG" > sdk.log || { tail -20 sdk.log; sdkmanager --list | grep android-tv; exit 1; }
+          echo no | avdmanager create avd -n tv -k "$IMG" -d tv_1080p
+          echo 'hw.keyboard=yes' >> "$ANDROID_AVD_HOME/tv.avd/config.ini"
+          adb start-server  # tạo khoá adb trước khi máy ảo bật, kẻo máy ảo không nhận adb này ("device unauthorized")
+          nohup emulator -avd tv -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          timeout 300 adb wait-for-device shell 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 1; done' || { tail -30 emulator.log; exit 1; }
+          wait $PIP
+      - name: Thử app
+        run: python tests/tv_test.py app-debug.apk shots
+      - if: failure()
+        run: timeout 30 adb logcat -d -v time > shots/logcat.txt; tail -20 emulator.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: RemoteDesk-tv-screenshots
+          path: shots
